@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Create a grid table (detail lines + text notes) in the active view
+"""Create a table (detail lines + text notes) in the active view
 from data copied from Excel (Ctrl+C on a selected range).
 
 Reads Excel's HTML clipboard format to preserve:
@@ -7,6 +7,10 @@ Reads Excel's HTML clipboard format to preserve:
   - text alignment (horizontal + vertical), read from inline style OR
     from the cell's CSS class (Excel usually stores alignment there)
   - actual column widths / row heights (from Excel's <col>/<tr> style)
+  - Bold / Italic / Underline, per cell or per character run, read from
+    Excel's CSS classes, inline styles and <b>/<i>/<u>/<font> tags, and
+    applied to each Text Note with Revit FormattedText (the selected Text
+    Note Type is used as-is; no Text Note Types are duplicated)
 
 Table geometry is scaled by the current view's Scale so the printed
 size on paper matches what you type in inches, regardless of the
@@ -26,6 +30,8 @@ Input values are validated before geometry creation, and unavailable fonts
 fall back to Arial for text-width measurement.
 """
 __title__ = "Table\nExcel to Revit"
+__doc__ = "Create a table in the active view from data copied from Excel"
+__author__ = "KMNguyen"
 
 import re
 import clr
@@ -48,7 +54,7 @@ from System.Windows.Forms import (
 from Autodesk.Revit.DB import (
     XYZ, Line, Transaction, TextNote, TextNoteOptions, TextNoteType,
     FilteredElementCollector, HorizontalTextAlignment, VerticalTextAlignment,
-    ViewType, BuiltInCategory, GraphicsStyleType, BuiltInParameter
+    ViewType, BuiltInCategory, GraphicsStyleType, BuiltInParameter, TextRange
 )
 
 from pyrevit import forms, revit, script
@@ -66,16 +72,13 @@ DEFAULT_FALLBACK_HEIGHT_IN = 0.3
 DEFAULT_PADDING_PERCENT = 10.0
 BASE_TEXT_SIZE_IN = 3.0 / 32.0  # size-multiplier reference (3/32" text)
 
-
 def inch_to_ft(value_inch):
     """Convert an inch value to Revit internal feet."""
     return value_inch * INCH_TO_FT
 
-
 def pt_to_ft(value_pt):
     """Convert a point (1/72 inch) value to Revit internal feet."""
     return inch_to_ft(value_pt * PT_TO_INCH)
-
 
 def measure_text_width_ft(text, font_family, point_size, font_style, width_factor):
     """Estimate one-line rendered width in feet (paper-space).
@@ -103,7 +106,6 @@ def measure_text_width_ft(text, font_family, point_size, font_style, width_facto
             measure_font.Dispose()
         g.Dispose()
         bmp.Dispose()
-
 
 # ---------------------------------------------------------------------------
 # 0. Validate active view
@@ -156,60 +158,256 @@ def get_clipboard_html():
         fragment = raw_html
     return fragment, raw_html
 
+FLAG_KEYS = ('bold', 'italic', 'underline')
+NO_FORMAT = (False, False, False)
+VOID_TAGS = ('br', 'img', 'hr', 'meta', 'input', 'col', 'wbr', 'link')
+TAG_RE = re.compile(r'<!--.*?-->|<(/?)([a-zA-Z][\w:\-]*)([^>]*)>', re.S)
 
-def strip_html_tags(inner_html):
-    """Remove HTML tags and decode entities to get plain cell text.
 
-    Excel's HTML clipboard source often contains literal line breaks and
-    extra whitespace purely for pretty-printing the markup (not meant as
-    real line breaks in the cell). Only explicit <br> tags represent an
-    intentional line break; everything else is collapsed into a single
-    space, matching how a browser would render the same HTML.
+def parse_style_flags(style_text):
+    """Read bold/italic/underline from a CSS declaration string.
+
+    Only properties that are explicitly present are returned, so a nested
+    style such as font-weight:400 can switch bold off again.
     """
-    # placeholder so <br> survives whitespace-collapsing below
-    text = re.sub(r'<br\s*/?>', '\x00LB\x00', inner_html, flags=re.I)
-    text = re.sub(r'<[^>]+>', '', text)
-    text = WebUtility.HtmlDecode(text)
+    flags = {}
+    if not style_text:
+        return flags
 
-    # collapse all whitespace runs (spaces, tabs, and literal newlines
-    # that were only present for HTML source formatting) into one space
-    text = re.sub(r'\s+', ' ', text)
+    weight_m = re.search(r'font-weight\s*:\s*["\']?([\w\-]+)', style_text, re.I)
+    if weight_m:
+        weight = weight_m.group(1).lower()
+        if weight.isdigit():
+            flags['bold'] = int(weight) >= 600
+        else:
+            flags['bold'] = weight in ('bold', 'bolder')
 
-    # restore the real, intentional line breaks
-    text = text.replace('\x00LB\x00', '\n')
+    style_m = re.search(r'font-style\s*:\s*["\']?([\w\-]+)', style_text, re.I)
+    if style_m:
+        flags['italic'] = style_m.group(1).lower() in ('italic', 'oblique')
 
-    # trim each line individually, keep intentional line breaks
-    lines = [line.strip() for line in text.split('\n')]
-    return '\n'.join(lines).strip()
+    deco_m = re.search(r'text-decoration(?:-line)?\s*:\s*([^;"\']+)', style_text, re.I)
+    if deco_m:
+        deco = deco_m.group(1).lower()
+        if 'underline' in deco:
+            flags['underline'] = True
+        elif 'none' in deco:
+            flags['underline'] = False
+
+    # Excel-specific underline property (single, double, accounting, none)
+    ul_m = re.search(r'text-underline-style\s*:\s*["\']?([\w\-]+)', style_text, re.I)
+    if ul_m:
+        flags['underline'] = ul_m.group(1).lower() != 'none'
+
+    return flags
+
+
+def merge_flags(base, updates):
+    """Return a (bold, italic, underline) tuple with updates applied."""
+    values = list(base)
+    for idx, key in enumerate(FLAG_KEYS):
+        if key in updates:
+            values[idx] = bool(updates[key])
+    return tuple(values)
+
+
+def get_attr_value(attrs, name):
+    """Read an HTML attribute value (double-quoted, single-quoted or bare)."""
+    pattern = r'\b' + name + r'\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))'
+    m = re.search(pattern, attrs, re.I)
+    if not m:
+        return None
+    for group in m.groups():
+        if group is not None:
+            return group
+    return None
+
+
+def element_flags(tag_name, attrs, base, css_classes):
+    """Formatting of an HTML element: tag semantics, CSS class, inline style."""
+    updates = {}
+    if tag_name in ('b', 'strong'):
+        updates['bold'] = True
+    elif tag_name in ('i', 'em'):
+        updates['italic'] = True
+    elif tag_name in ('u', 'ins'):
+        updates['underline'] = True
+
+    class_value = get_attr_value(attrs, 'class')
+    if class_value:
+        for cls in class_value.split():
+            updates.update(css_classes.get(cls, {}).get('format', {}))
+
+    updates.update(parse_style_flags(get_attr_value(attrs, 'style')))
+    return merge_flags(base, updates)
+
+
+def parse_rich_text(inner_html, base_flags, css_classes):
+    """Convert cell HTML to plain text plus one format tuple per character.
+
+    Whitespace handling matches a browser: literal source line breaks and
+    runs of whitespace collapse to one space; only <br> is a real line break.
+    """
+    chars = []  # (character, or None for <br>, flags)
+    stack = [('', base_flags)]
+    pos = 0
+
+    def add_text(chunk, flags):
+        if chunk:
+            for ch in WebUtility.HtmlDecode(chunk):
+                chars.append((ch, flags))
+
+    for m in TAG_RE.finditer(inner_html):
+        add_text(inner_html[pos:m.start()], stack[-1][1])
+        pos = m.end()
+        if m.group(2) is None:  # HTML comment
+            continue
+
+        is_closing = m.group(1) == '/'
+        tag_name = m.group(2).lower()
+        attrs = m.group(3) or ''
+
+        if tag_name == 'br':
+            chars.append((None, stack[-1][1]))
+            continue
+        if is_closing:
+            for idx in range(len(stack) - 1, 0, -1):
+                if stack[idx][0] == tag_name:
+                    del stack[idx:]
+                    break
+            continue
+        if tag_name in VOID_TAGS or attrs.rstrip().endswith('/'):
+            continue
+        stack.append((tag_name, element_flags(tag_name, attrs, stack[-1][1], css_classes)))
+
+    add_text(inner_html[pos:], stack[-1][1])
+
+    # collapse whitespace, keep intentional <br> line breaks
+    collapsed = []
+    prev_space = False
+    for ch, flags in chars:
+        if ch is None:
+            collapsed.append((u'\n', flags))
+            prev_space = False
+        elif ch.isspace():
+            if not prev_space:
+                collapsed.append((u' ', flags))
+            prev_space = True
+        else:
+            collapsed.append((ch, flags))
+            prev_space = False
+
+    # trim spaces at the start/end of every line
+    lines = [[]]
+    for item in collapsed:
+        if item[0] == u'\n':
+            lines.append([item])
+        else:
+            lines[-1].append(item)
+
+    trimmed = []
+    for line in lines:
+        head = line[:1] if line and line[0][0] == u'\n' else []
+        body = line[len(head):]
+        while body and body[0][0] == u' ':
+            body.pop(0)
+        while body and body[-1][0] == u' ':
+            body.pop()
+        trimmed.extend(head + body)
+
+    # trim leading/trailing blank lines of the whole cell
+    while trimmed and trimmed[0][0] in (u' ', u'\n'):
+        trimmed.pop(0)
+    while trimmed and trimmed[-1][0] in (u' ', u'\n'):
+        trimmed.pop()
+
+    text = u''.join(ch for ch, _ in trimmed)
+    char_flags = [flags for _, flags in trimmed]
+    return text, char_flags
 
 
 def parse_css_classes(raw_html):
-    """Parse the <style> block for '.classname { ... }' rules and extract
-    text-align / vertical-align declarations, keyed by class name.
-    Excel typically stores cell alignment here (e.g. .xl65, .xl66),
-    not as inline style on the <td> itself."""
-    style_match = re.search(r'<style[^>]*>(.*?)</style>', raw_html, re.S | re.I)
-    if not style_match:
+    """Parse '.classname { ... }' rules from every <style> block.
+
+    Returns {class_name: {'align': ..., 'valign': ..., 'format': {...}}}.
+    Excel stores cell alignment and cell-level Bold/Italic/Underline in
+    classes such as .xl65, and rich-text runs in classes such as .font5.
+    """
+    style_blocks = re.findall(r'<style[^>]*>(.*?)</style>', raw_html, re.S | re.I)
+    if not style_blocks:
         return {}
-    style_block = style_match.group(1)
 
     classes = {}
-    for rule_m in re.finditer(r'\.([\w\-]+)\s*\{([^}]*)\}', style_block, re.S | re.I):
-        class_name = rule_m.group(1)
-        body = rule_m.group(2)
+    for style_block in style_blocks:
+        for rule_m in re.finditer(r'\.([\w\-]+)\s*\{([^}]*)\}', style_block, re.S | re.I):
+            class_name = rule_m.group(1)
+            body = rule_m.group(2)
 
-        align_m = re.search(r'text-align\s*:\s*(\w+)', body, re.I)
-        valign_m = re.search(r'vertical-align\s*:\s*(\w+)', body, re.I)
+            align_m = re.search(r'text-align\s*:\s*(\w+)', body, re.I)
+            valign_m = re.search(r'vertical-align\s*:\s*(\w+)', body, re.I)
 
-        entry = {}
-        if align_m and align_m.group(1).lower() != 'general':
-            entry['align'] = align_m.group(1).lower()
-        if valign_m:
-            entry['valign'] = valign_m.group(1).lower()
+            entry = classes.setdefault(class_name, {})
+            if align_m and align_m.group(1).lower() != 'general':
+                entry['align'] = align_m.group(1).lower()
+            if valign_m:
+                entry['valign'] = valign_m.group(1).lower()
 
-        if entry:
-            classes[class_name] = entry
+            format_flags = parse_style_flags(body)
+            if format_flags:
+                entry.setdefault('format', {}).update(format_flags)
     return classes
+
+
+def get_format_runs(char_flags):
+    """Group consecutive characters with identical formatting.
+
+    Returns a list of (start, length, (bold, italic, underline)).
+    """
+    runs = []
+    start = 0
+    for idx in range(1, len(char_flags) + 1):
+        if idx == len(char_flags) or char_flags[idx] != char_flags[start]:
+            runs.append((start, idx - start, char_flags[start]))
+            start = idx
+    return runs
+
+
+def apply_text_formatting(note, text, char_flags):
+    """Apply Bold/Italic/Underline to a Text Note with FormattedText.
+
+    If a whole cell has the same formatting, the whole-text setter is used
+    (most robust). Otherwise each character run is formatted by TextRange.
+    """
+    if not char_flags or not any(any(flags) for flags in char_flags):
+        return
+
+    formatted = note.GetFormattedText()
+    plain_len = len(formatted.GetPlainText())
+    setters = (
+        formatted.SetBoldStatus,
+        formatted.SetItalicStatus,
+        formatted.SetUnderlineStatus,
+    )
+
+    visible_flags = [
+        flags for ch, flags in zip(text, char_flags) if not ch.isspace()
+    ] or char_flags
+
+    for idx, setter in enumerate(setters):
+        states = set(flags[idx] for flags in visible_flags)
+        if True not in states:
+            continue
+        if states == set([True]):
+            setter(True)
+            continue
+        for start, length, flags in get_format_runs(char_flags):
+            if not flags[idx] or start >= plain_len:
+                continue
+            length = min(length, plain_len - start)
+            if length > 0:
+                setter(TextRange(start, length), True)
+
+    note.SetFormattedText(formatted)
 
 
 def parse_col_widths_pt(html_fragment, n_cols):
@@ -238,7 +436,6 @@ def parse_col_widths_pt(html_fragment, n_cols):
     elif len(widths) > n_cols:
         widths = widths[:n_cols]
     return widths
-
 
 def parse_html_table(html_fragment, css_classes):
     """Parse <tr>/<td> rows directly from the fragment into placed cells,
@@ -305,7 +502,14 @@ def parse_html_table(html_fragment, css_classes):
                 if valign is None and 'valign' in class_info:
                     valign = class_info['valign']
 
-            text = strip_html_tags(inner)
+            # cell-level formatting: CSS class first, then inline style
+            cell_format = {}
+            for cls in cell_classes:
+                cell_format.update(css_classes.get(cls, {}).get('format', {}))
+            cell_format.update(parse_style_flags(get_attr_value(attrs, 'style')))
+            base_flags = merge_flags(NO_FORMAT, cell_format)
+
+            text, char_flags = parse_rich_text(inner, base_flags, css_classes)
 
             for dr in range(rowspan):
                 for dc in range(colspan):
@@ -314,7 +518,8 @@ def parse_html_table(html_fragment, css_classes):
             placed_cells.append({
                 'row': r, 'col': c,
                 'rowspan': rowspan, 'colspan': colspan,
-                'text': text, 'align': align, 'valign': valign
+                'text': text, 'align': align, 'valign': valign,
+                'flags': char_flags
             })
             c += colspan
         max_cols = max(max_cols, c)
@@ -332,7 +537,6 @@ def parse_html_table(html_fragment, css_classes):
     col_widths_pt = parse_col_widths_pt(html_fragment, n_cols)
 
     return placed_cells, n_rows, n_cols, col_widths_pt, row_heights_pt
-
 
 def parse_plain_text_table():
     """Fallback: parse tab-separated plain text clipboard content.
@@ -356,10 +560,10 @@ def parse_plain_text_table():
             placed_cells.append({
                 'row': r, 'col': c,
                 'rowspan': 1, 'colspan': 1,
-                'text': text, 'align': None, 'valign': None
+                'text': text, 'align': None, 'valign': None,
+                'flags': []
             })
     return placed_cells, n_rows, n_cols
-
 
 html_fragment, raw_html = get_clipboard_html()
 css_classes = parse_css_classes(raw_html) if raw_html else {}
@@ -535,7 +739,6 @@ class TableSetupForm(Form):
         self.layout.Controls.Add(control, 1, row)
         self._last_control = control
 
-
 setup_form = TableSetupForm()
 result = setup_form.ShowDialog()
 
@@ -643,6 +846,8 @@ valign_map = {
     'middle': VerticalTextAlignment.Middle,
     'bottom': VerticalTextAlignment.Bottom,
 }
+
+format_errors = []
 
 t = Transaction(doc, 'Create Table from Clipboard')
 t.Start()
@@ -762,8 +967,15 @@ try:
         # Text Note Type's real font/size; if that's wider than the cell,
         # use it instead so the note stays single-line (overflowing past
         # the cell, like Excel) rather than word-wrapping into 2+ lines
+        cell_flags = cell.get('flags') or []
+        cell_font_style = font_style
+        if any(flags[0] for flags in cell_flags):
+            cell_font_style |= FontStyle.Bold
+        if any(flags[1] for flags in cell_flags):
+            cell_font_style |= FontStyle.Italic
+
         measured_width_ft = measure_text_width_ft(
-            content, font_family_name, point_size, font_style, width_factor
+            content, font_family_name, point_size, cell_font_style, width_factor
         ) * SAFETY_MARGIN
 
         desired_width = max(desired_width_cell, measured_width_ft)
@@ -774,12 +986,26 @@ try:
         elif safe_width > max_width_limit:
             safe_width = max_width_limit
 
-        TextNote.Create(
+        note = TextNote.Create(
             doc, view.Id, XYZ(anchor_x, anchor_y, origin.Z),
             safe_width, content, text_options
         )
 
+        # formatting errors must never remove or roll back the text itself
+        try:
+            apply_text_formatting(note, content, cell_flags)
+        except Exception as format_ex:
+            format_errors.append('Cell ({}, {}): {}'.format(r + 1, c + 1, format_ex))
+
     t.Commit()
+
+    if format_errors:
+        forms.alert(
+            'Table created, but Bold/Italic/Underline could not be applied '
+            'to {} cell(s).\n\nFirst error:\n{}'.format(
+                len(format_errors), format_errors[0]
+            )
+        )
 
 except Exception as ex:
     t.RollBack()
