@@ -12,6 +12,7 @@ import shutil
 import struct
 import hashlib
 import tempfile
+import time
 import clr
 clr.AddReference("PresentationCore")
 clr.AddReference("PresentationFramework")
@@ -19,13 +20,17 @@ clr.AddReference("WindowsBase")
 clr.AddReference("System")   # System.Diagnostics.Process lives in System.dll
 clr.AddReference("System.Drawing")
 
-from System import Array, Byte
+from System import Action, Array, Byte
 from System.Drawing import Size
 from System.Drawing.Imaging import ImageFormat
 from System.IO import MemoryStream
-from System.Windows import RoutedEventHandler, SystemParameters
-from System.Windows.Controls import Button, TreeViewItem
+from System.Windows import Point, RoutedEventHandler, SystemParameters
+from System.Windows.Controls import (
+    Button, ScrollChangedEventHandler, ScrollViewer, TreeViewItem
+)
+from System.Windows.Media import VisualTreeHelper
 from System.Windows.Media.Imaging import BitmapImage, BitmapCacheOption
+from System.Windows.Threading import DispatcherPriority
 
 from Autodesk.Revit.DB import (
     FilteredElementCollector, FamilySymbol, BuiltInCategory, BuiltInParameter,
@@ -35,7 +40,10 @@ from Autodesk.Revit.Exceptions import OperationCanceledException
 from Autodesk.Revit.DB import (
     Element, ElementId, FilledRegion, FilledRegionType, ViewFamilyType, ViewFamily,
     ViewDrafting, CurveLoop, Line, XYZ, TransactionGroup, ImageExportOptions,
-    ExportRange, ImageFileType, ImageResolution, ZoomFitType, FitDirectionType
+    ExportRange, ImageFileType, ImageResolution, ZoomFitType, FitDirectionType,
+    CopyPasteOptions, DuplicateTypeAction, ElementTransformUtils, FailureProcessingResult,
+    FamilyPlacementType, IDuplicateTypeNamesHandler, IFailuresPreprocessor,
+    SubTransaction, Transform, TransactionStatus, UnitSystem
 )
 from Autodesk.Revit.UI import RevitCommandId, PostableCommand
 from Autodesk.Revit.UI.Events import IdlingEventArgs
@@ -61,16 +69,17 @@ PROJECT_ID = doc.CreationGUID.ToString()
 THUMB_DIR = os.path.join(APP_DIR, "thumbs", PROJECT_ID)
 REGION_THUMB_DIR = os.path.join(APP_DIR, "region_thumbs", PROJECT_ID)   # readable PNGs, one per type
 
-# Detail Item thumbnails: use the preview image that Revit already has, which is fast
-# and always up to date. Set to False to always read the image from the family file.
+# Use the preview image that Revit already has for a Detail Item, when there is one
 USE_REVIT_PREVIEW = True
 REVIT_PREVIEW_PX = 256
 
-# Filled Region preview rendering (a temporary drafting view, rolled back afterwards)
-PREVIEW_SCALE = 10        # drafting view scale 1:10
+# Rendered thumbnails
+PREVIEW_PX = 360          # longest side of the image in pixels
+PREVIEW_PAPER_MM = 60.0   # printed size of a Detail Item, which decides its line weights
+PREVIEW_LINE = 2.0        # length in feet of line based Detail Items
+PREVIEW_SCALE = 10        # view scale 1:10 for Filled Regions
 PREVIEW_W = 1.0           # region width  in feet (~305 mm real size)
 PREVIEW_H = 0.65          # region height in feet
-PREVIEW_PX = 360          # exported image size in pixels
 
 
 # ---------------------------------------------------------------------------
@@ -203,10 +212,18 @@ def png_to_image(png):
 
 
 # ---------------------------------------------------------------------------
-# Thumbnails: Revit's own preview image, or else the preview of the family file.
-# Opening a family is slow, so images from family files are cached on disk.
+# Thumbnails
+# The window opens first. Thumbnails are then loaded only for the cards on the
+# screen, a few at a time, from the first source that works:
+#   1. the disk cache of this project
+#   2. the preview image that Revit already has (Detail Items)
+#   3. a rendering in a temporary project, which is never saved
+#   4. the slow way, one by one: the family file, or for a Filled Region a
+#      temporary view in this project that is rolled back
 # ---------------------------------------------------------------------------
-THUMBS = {}      # family name -> (image or None, reason when there is no image)
+THUMBS = {}      # cache path -> (image or None, reason when there is no image)
+STATS = {"cache": 0, "revit": 0, "render": 0, "render_time": 0.0,
+         "slow": 0, "slow_time": 0.0, "collect_time": 0.0}
 
 
 def is_blank(img):
@@ -220,7 +237,7 @@ def is_blank(img):
 
 
 def revit_preview(symbol):
-    """The preview image Revit shows for this type, or None."""
+    """PNG bytes of the preview image Revit shows for this type, or None."""
     try:
         bitmap = symbol.GetPreviewImage(Size(REVIT_PREVIEW_PX, REVIT_PREVIEW_PX))
         if bitmap is None:
@@ -228,8 +245,9 @@ def revit_preview(symbol):
         ms = MemoryStream()
         bitmap.Save(ms, ImageFormat.Png)
         bitmap.Dispose()
-        img = png_to_image(ms.ToArray())
-        return None if img is None or is_blank(img) else img
+        png = bytes(bytearray(ms.ToArray()))
+        img = png_to_image(png)
+        return None if img is None or is_blank(img) else png
     except Exception:
         return None
 
@@ -247,15 +265,187 @@ def thumb_path(family):
     return os.path.join(THUMB_DIR, "{}_{}.png".format(thumb_prefix(family.Name), version))
 
 
-def remove_cached_thumbs(family_name):
-    """Delete the cached images of a family, including those of older versions."""
-    prefix = thumb_prefix(family_name)
-    for fn in os.listdir(THUMB_DIR):
+def remove_files(folder, prefix=""):
+    """Delete the files in a cache folder whose name starts with prefix."""
+    for fn in os.listdir(folder):
         if fn.startswith(prefix):
             try:
-                os.remove(os.path.join(THUMB_DIR, fn))
+                os.remove(os.path.join(folder, fn))
             except OSError:
                 pass
+
+
+class UseDestinationTypes(IDuplicateTypeNamesHandler):
+    """Answers the "duplicate types" question, so that no dialog appears."""
+    def OnDuplicateTypeNamesFound(self, args):
+        return DuplicateTypeAction.UseDestinationTypes
+
+
+class IgnoreWarnings(IFailuresPreprocessor):
+    """Only used in the temporary project."""
+    def PreprocessFailures(self, accessor):
+        accessor.DeleteAllWarnings()
+        return FailureProcessingResult.Continue
+
+
+def drafting_view_type(d):
+    for v in FilteredElementCollector(d).OfClass(ViewFamilyType):
+        if v.ViewFamily == ViewFamily.Drafting:
+            return v
+    raise Exception("There is no drafting view type")
+
+
+def create_region(d, view, type_id, corner, right, up, width, height):
+    """Create a rectangular filled region in a view."""
+    pts = [corner, corner + right * width, corner + right * width + up * height,
+           corner + up * height]
+    loop = CurveLoop()
+    for i in range(4):
+        loop.Append(Line.CreateBound(pts[i], pts[(i + 1) % 4]))
+    loops = List[CurveLoop]()
+    loops.Add(loop)
+    return FilledRegion.Create(d, type_id, view.Id, loops)
+
+
+def export_views(d, views, direction):
+    """Export views as images. Returns {view name: PNG bytes}."""
+    out_dir = tempfile.mkdtemp(prefix="2dcb_")
+    try:
+        ids = List[ElementId]()
+        for view in views:
+            ids.Add(view.Id)
+        opts = ImageExportOptions()
+        opts.ExportRange = ExportRange.SetOfViews
+        opts.SetViewsAndSheets(ids)
+        opts.FilePath = os.path.join(out_dir, "thumb")
+        opts.HLRandWFViewsFileType = ImageFileType.PNG
+        opts.ShadowViewsFileType = ImageFileType.PNG
+        opts.ImageResolution = ImageResolution.DPI_150
+        opts.ZoomType = ZoomFitType.FitToPage
+        opts.FitDirection = direction
+        opts.PixelSize = PREVIEW_PX
+        d.ExportImage(opts)
+        images = {}
+        files = [fn for fn in os.listdir(out_dir) if fn.lower().endswith(".png")]
+        for view in views:                   # Revit appends the view name to the file name
+            for fn in files:
+                if os.path.splitext(fn)[0].endswith(view.Name) or len(files) == len(views) == 1:
+                    with open(os.path.join(out_dir, fn), "rb") as f:
+                        images[view.Name] = f.read()
+        return images
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
+
+
+class TypeRenderer(object):
+    """Draws types in a temporary project and exports them as images.
+
+    The user's project is only read: nothing is changed, borrowed or added to Undo.
+    """
+    def __init__(self):
+        self.doc = None
+        self.problem = u""       # why the temporary project cannot be used
+        self.view_type = None
+        self.count = 0
+
+    def open(self):
+        if self.doc is None:
+            self.doc = HOST_APP.app.NewProjectDocument(UnitSystem.Imperial)
+            self.view_type = drafting_view_type(self.doc)
+
+    def close(self):
+        if self.doc is not None:
+            try:
+                self.doc.Close(False)
+            except Exception:
+                pass
+            self.doc = None
+
+    def render(self, sources):
+        """Returns one (PNG bytes or None, reason) for each type."""
+        results = [(None, u"Revit did not export an image") for _ in sources]
+        placed = {}              # index -> (view, element)
+        wide, tall = [], []
+        t = Transaction(self.doc, "Thumbnails")
+        t.Start()
+        try:
+            handling = t.GetFailureHandlingOptions()
+            handling.SetFailuresPreprocessor(IgnoreWarnings())
+            t.SetFailureHandlingOptions(handling)
+            for n, source in enumerate(sources):
+                step = SubTransaction(self.doc)
+                step.Start()
+                try:
+                    placed[n] = self._place(source)
+                    step.Commit()
+                except Exception as ex:
+                    step.RollBack()
+                    results[n] = (None, u"{}".format(ex))
+            self.doc.Regenerate()
+            for n in list(placed):
+                view, element = placed[n]
+                box = element.get_BoundingBox(view)
+                if box is None:
+                    results[n] = (None, u"The type has no visible geometry")
+                    del placed[n]
+                    continue
+                width, height = box.Max.X - box.Min.X, box.Max.Y - box.Min.Y
+                if not isinstance(element, FilledRegion):
+                    scale = max(width, height) * 304.8 / PREVIEW_PAPER_MM
+                    view.Scale = int(min(max(round(scale), 1), 24000))
+                (tall if height > width else wide).append(view)
+            if t.Commit() != TransactionStatus.Committed:
+                raise Exception("Revit did not accept the temporary views")
+        except Exception:
+            if t.HasStarted() and not t.HasEnded():
+                t.RollBack()
+            raise
+        images = {}
+        if wide:
+            images.update(export_views(self.doc, wide, FitDirectionType.Horizontal))
+        if tall:
+            images.update(export_views(self.doc, tall, FitDirectionType.Vertical))
+        for n, (view, element) in placed.items():
+            if view.Name in images:
+                results[n] = (images[view.Name], u"")
+        return results
+
+    def _place(self, source):
+        """Copy a type to the temporary project and place it in a view of its own."""
+        copy = self._copy(source)
+        view = ViewDrafting.Create(self.doc, self.view_type.Id)
+        self.count += 1
+        view.Name = "T{:05d}".format(self.count)
+        if isinstance(copy, FilledRegionType):
+            view.Scale = PREVIEW_SCALE
+            return view, create_region(self.doc, view, copy.Id, XYZ.Zero, XYZ.BasisX, XYZ.BasisY,
+                                       PREVIEW_W, PREVIEW_H)
+        if not copy.IsActive:
+            copy.Activate()
+        if copy.Family.FamilyPlacementType == FamilyPlacementType.CurveBasedDetail:
+            place = Line.CreateBound(XYZ.Zero, XYZ(PREVIEW_LINE, 0, 0))
+        else:
+            place = XYZ.Zero
+        return view, self.doc.Create.NewFamilyInstance(place, copy, view)
+
+    def _copy(self, source):
+        opts = CopyPasteOptions()
+        opts.SetDuplicateTypeNamesHandler(UseDestinationTypes())
+        ids = List[ElementId]()
+        ids.Add(source.Id)
+        copies = ElementTransformUtils.CopyElements(doc, ids, self.doc, Transform.Identity, opts)
+        found = [self.doc.GetElement(i) for i in copies]
+        # a type that came along earlier inside another family is not copied again
+        found.extend(FilteredElementCollector(self.doc).OfClass(source.GetType()))
+        for e in found:
+            if (e is not None and e.GetType() == source.GetType()
+                    and type_name(e) == type_name(source)
+                    and (isinstance(e, FilledRegionType) or e.Family.Name == source.Family.Name)):
+                return e
+        raise Exception("The type could not be copied to the temporary project")
+
+
+RENDERER = TypeRenderer()
 
 
 def pick_preview_view(fdoc):
@@ -306,51 +496,92 @@ def make_family_thumb(family):
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def family_file_thumb(family):
-    """(image, reason) from the family file, using the disk cache when possible."""
-    path = thumb_path(family)
-    reason_path = path + ".txt"              # kept so a failed family is not opened every time
-    img = load_thumb_file(path)
-    if img is not None:
-        return img, u""
-    if os.path.exists(reason_path):
-        with open(reason_path, "rb") as f:
-            return None, f.read().decode("utf-8")
-    png, reason = make_family_thumb(family)
+def load_quick(card):
+    """Load a thumbnail that needs no rendering, when there is one."""
+    path = card.path()
+    if path not in THUMBS:
+        img = load_thumb_file(path)
+        if img is not None:
+            THUMBS[path] = (img, u"")
+            STATS["cache"] += 1
+        elif USE_REVIT_PREVIEW and isinstance(card, FamItem):
+            png = revit_preview(card.source())
+            if png:
+                save_thumb(card, png)
+                STATS["revit"] += 1
+    if path in THUMBS:
+        card.finish(*THUMBS[path])
+
+
+def save_thumb(card, png, reason=u""):
+    """Finish a card. The image is cached on disk, a failure only until the tool ends."""
     img = png_to_image(png)
-    remove_cached_thumbs(family.Name)
+    if img is not None and is_blank(img):
+        img, reason = None, u"The image is empty"
+    path = card.path()
     if img is None:
-        reason = reason or u"The preview image could not be read"
-        with open(reason_path, "wb") as f:
-            f.write(reason.encode("utf-8"))
-        return None, reason
-    with open(path, "wb") as f:
-        f.write(png)
-    return img, u""
+        reason = reason or u"The image could not be read"
+    else:
+        reason = u""
+        try:
+            remove_files(os.path.dirname(path), card.cache_prefix())
+            with open(path, "wb") as f:
+                f.write(png)
+        except (IOError, OSError):
+            pass                             # only the cache: the image is still shown
+    THUMBS[path] = (img, reason)
+    card.finish(img, reason)
 
 
-def ensure_thumbs(infos, rebuild=False):
-    """Fill THUMBS for families that are not in it yet (for all when rebuild=True)."""
-    if not os.path.isdir(THUMB_DIR):
-        os.makedirs(THUMB_DIR)
-    if rebuild:
-        THUMBS.clear()
-        for info in infos:
-            remove_cached_thumbs(info.Name)
-    missing = [i for i in infos if i.Name not in THUMBS]
-    if not missing:
-        return
-    total = len(missing)
-    with forms.ProgressBar(title="Loading thumbnails... ({value} of {max_value})",
-                           cancellable=True) as pb:
-        for n, info in enumerate(missing, 1):
-            if pb.cancelled:
-                for left in missing[n - 1:]:
-                    THUMBS[left.Name] = (None, u"Cancelled. Click Refresh to continue")
-                break
-            pb.update_progress(n, total)
-            img = revit_preview(info.Symbols[0]) if USE_REVIT_PREVIEW else None
-            THUMBS[info.Name] = (img, u"") if img else family_file_thumb(info.Family)
+def load_rendered(cards):
+    """Render cards in the temporary project. Failed cards are left for load_slow."""
+    started = time.time()
+    try:
+        RENDERER.open()
+        results = RENDERER.render([c.source() for c in cards])
+    except Exception as ex:
+        RENDERER.problem = u"{}".format(ex) or u"unknown error"
+        results = [(None, RENDERER.problem)] * len(cards)
+    for card, (png, reason) in zip(cards, results):
+        card.rendered = True
+        if png:
+            save_thumb(card, png, reason)
+            STATS["render"] += 1
+    STATS["render_time"] += time.time() - started
+
+
+def load_slow(card):
+    started = time.time()
+    save_thumb(card, *card.slow_png())
+    STATS["slow"] += 1
+    STATS["slow_time"] += time.time() - started
+
+
+class Card(object):
+    """Shared by the cards of both tabs."""
+    def __init__(self, info):
+        self.Info = info
+        self.Name = info.Name
+        self.Key = info.Name
+        self.Group = group_of(info.Name)
+        self.Heart = HEART_OFF
+        self.reset()
+
+    def reset(self):
+        self.Thumb = None
+        self.Note = u"Loading..."
+        self.Problem = u""
+        self.Tip = self.Name
+        self.done = False
+        self.tried = False                   # True after load_quick
+        self.rendered = False                # True after a try in the temporary project
+
+    def finish(self, img, reason):
+        self.done = True
+        self.Thumb = img
+        self.Problem = reason
+        self.Note = u"" if img is not None else u"No preview"
+        self.Tip = self.Name + (u"\nNo preview: " + reason if reason else u"")
 
 
 # ---------------------------------------------------------------------------
@@ -411,32 +642,31 @@ def collect_families():
     return sorted(infos.values(), key=lambda i: i.Name.lower())
 
 
-class FamItem(object):
+class FamItem(Card):
     """One card = one family."""
     def __init__(self, info):
-        self.Info = info
-        self.Name = info.Name
-        self.Key = info.Name
-        self.Group = group_of(info.Name)
+        Card.__init__(self, info)
         self.Symbols = info.Symbols
         self.Sub = u"Detail Items \u2022 {} Type{}".format(
             len(info.Symbols), u"" if len(info.Symbols) == 1 else u"s")
         self.Placed = u"Placed: {}".format(info.PlacedCount)
         self.TypeNames = [symbol_name(sym).lower() for sym in info.Symbols]
-        self.Thumb, self.Problem = THUMBS.get(info.Name, (None, u""))
-        self.Tip = info.Name
-        if self.Problem:
-            self.Tip += u"\nNo preview: " + self.Problem
-        self.Heart = HEART_OFF
+
+    def source(self):
+        return self.Symbols[0]
+
+    def path(self):
+        return thumb_path(self.Info.Family)
+
+    def cache_prefix(self):
+        return thumb_prefix(self.Name)
+
+    def slow_png(self):
+        return make_family_thumb(self.Info.Family)
 
 
 # ---------------------------------------------------------------------------
 # Filled Region Types
-# A Filled Region Type has no family file, so its thumbnail is rendered by
-# Revit itself: one temporary drafting view holds a single filled region, its
-# type is swapped for every thumbnail, the view is exported with
-# Document.ExportImage, and the whole thing is rolled back at the end
-# (the project is left untouched). PNGs are kept in REGION_THUMB_DIR.
 # ---------------------------------------------------------------------------
 def type_name(t):
     try:
@@ -491,20 +721,6 @@ def collect_regions():
     return sorted(out, key=lambda i: i.Name.lower())
 
 
-REGION_FAILED = set()    # paths of thumbnails that Revit could not export in this run
-
-
-def region_thumb_missing(info):
-    """True when the thumbnail must be rendered. An empty file is a failed export."""
-    path = region_thumb_path(info)
-    if path in REGION_FAILED:
-        return False                    # tried already: try again the next time the tool runs
-    try:
-        return os.path.getsize(path) == 0
-    except Exception:
-        return True
-
-
 def region_thumb_path(info):
     safe = re.sub(r'[\\/:*?"<>|]+', u"_", info.Name).strip() or u"region"
     h = hashlib.md5((info.Name + u"|" + info.Sig).encode("utf-8")).hexdigest()[:8]
@@ -521,146 +737,54 @@ def load_thumb_file(path):
         return None
 
 
-class RegionItem(object):
+class RegionItem(Card):
     """One card = one Filled Region Type."""
     def __init__(self, info):
-        self.Info = info
+        Card.__init__(self, info)
         self.Type = info.Type
-        self.Name = info.Name
-        self.Key = info.Name
-        self.Group = group_of(info.Name)
         self.Sub = info.FgName + (u"  \u2022  Masking" if info.Masking else u"")
         self.Placed = u"Placed: {}".format(info.Placed)
-        self.Thumb = load_thumb_file(region_thumb_path(info))
-        self.Heart = HEART_OFF
+
+    def source(self):
+        return self.Type
+
+    def path(self):
+        return region_thumb_path(self.Info)
+
+    def cache_prefix(self):
+        return os.path.basename(self.path())
+
+    def slow_png(self):
+        return render_region_here(self.Type)
 
 
-def _make_preview_view(vft, rtype):
-    """Create (inside the caller's TransactionGroup) a drafting view with one region."""
-    t = Transaction(doc, "Create region preview view")
-    t.Start()
+def render_region_here(rtype):
+    """Render a region type in a temporary view of this project, then roll it back.
+
+    Returns (PNG bytes or None, reason when there is no PNG).
+    """
+    if doc.IsReadOnly:
+        return None, u"The project is read-only"
+    group = TransactionGroup(doc, "Filled Region thumbnail")
+    group.Start()
     try:
-        view = ViewDrafting.Create(doc, vft.Id)
-        view.Scale = PREVIEW_SCALE
-        w, h = PREVIEW_W, PREVIEW_H
-        pts = [XYZ(0, 0, 0), XYZ(w, 0, 0), XYZ(w, h, 0), XYZ(0, h, 0)]
-        loop = CurveLoop()
-        for i in range(4):
-            loop.Append(Line.CreateBound(pts[i], pts[(i + 1) % 4]))
-        loops = List[CurveLoop]()
-        loops.Add(loop)
-        region = FilledRegion.Create(doc, rtype.Id, view.Id, loops)
-        doc.Regenerate()
-        try:                                    # tight crop around the region
-            pad = 0.05
-            view.CropBoxActive = True
-            bb = view.CropBox
-            bb.Min = XYZ(-pad, -pad, bb.Min.Z)
-            bb.Max = XYZ(w + pad, h + pad, bb.Max.Z)
-            view.CropBox = bb
-            view.CropBoxVisible = False
-        except Exception:
-            pass                                # export still fits to the content
-        t.Commit()
-        return view, region
-    except Exception:
-        t.RollBack()
-        raise
-
-
-def _export_view_png(view, out_dir):
-    for fn in os.listdir(out_dir):
+        t = Transaction(doc, "Create region preview view")
+        t.Start()
         try:
-            os.remove(os.path.join(out_dir, fn))
-        except OSError:
-            pass
-    ids = List[ElementId]()
-    ids.Add(view.Id)
-    opts = ImageExportOptions()
-    opts.ExportRange = ExportRange.SetOfViews
-    opts.SetViewsAndSheets(ids)
-    opts.FilePath = os.path.join(out_dir, "region")
-    opts.HLRandWFViewsFileType = ImageFileType.PNG
-    opts.ShadowViewsFileType = ImageFileType.PNG
-    opts.ImageResolution = ImageResolution.DPI_150
-    opts.ZoomType = ZoomFitType.FitToPage
-    opts.FitDirection = FitDirectionType.Horizontal
-    opts.PixelSize = PREVIEW_PX
-    doc.ExportImage(opts)
-    for fn in os.listdir(out_dir):           # Revit appends the view name to the file name
-        if fn.lower().endswith(".png"):
-            with open(os.path.join(out_dir, fn), "rb") as f:
-                return f.read()
-    return None
-
-
-def ensure_region_thumbs(infos, rebuild=False):
-    """Render missing Filled Region thumbnails (all of them when rebuild=True)."""
-    if not os.path.isdir(REGION_THUMB_DIR):
-        os.makedirs(REGION_THUMB_DIR)
-    if rebuild:
-        for fn in os.listdir(REGION_THUMB_DIR):
-            if fn.lower().endswith(".png"):
-                try:
-                    os.remove(os.path.join(REGION_THUMB_DIR, fn))
-                except OSError:
-                    pass
-        REGION_FAILED.clear()
-    missing = [i for i in infos if region_thumb_missing(i)]
-    if not missing or doc.IsReadOnly:
-        return
-    vft = None
-    for v in FilteredElementCollector(doc).OfClass(ViewFamilyType):
-        if v.ViewFamily == ViewFamily.Drafting:
-            vft = v
-            break
-    if vft is None:
-        return
-
-    tmp_dir = tempfile.mkdtemp(prefix="frb_")
-    error = None
-    tg = TransactionGroup(doc, "Filled Region thumbnails")
-    tg.Start()
-    try:
-        view, region = _make_preview_view(vft, missing[0].Type)
-        total = len(missing)
-        with forms.ProgressBar(title="Rendering filled region thumbnails... ({value} of {max_value})",
-                               cancellable=True) as pb:
-            for n, info in enumerate(missing, 1):
-                if pb.cancelled:
-                    break
-                pb.update_progress(n, total)
-                if n > 1:
-                    # always look the region up again: its id/reference may change
-                    # after a type change, so a cached element can become None
-                    region = (FilteredElementCollector(doc, view.Id)
-                              .OfClass(FilledRegion).FirstElement())
-                    if region is None:
-                        raise Exception("Preview region not found in the temporary view")
-                    t = Transaction(doc, "Set region type")
-                    t.Start()
-                    try:
-                        region.ChangeTypeId(info.Type.Id)
-                        t.Commit()
-                    except Exception:
-                        t.RollBack()
-                        raise
-                png = _export_view_png(view, tmp_dir)
-                if not png:
-                    REGION_FAILED.add(region_thumb_path(info))
-                    continue
-                with open(region_thumb_path(info), "wb") as f:
-                    f.write(png)
+            view = ViewDrafting.Create(doc, drafting_view_type(doc).Id)
+            view.Scale = PREVIEW_SCALE
+            create_region(doc, view, rtype.Id, XYZ.Zero, XYZ.BasisX, XYZ.BasisY,
+                          PREVIEW_W, PREVIEW_H)
+            t.Commit()
+        except Exception:
+            t.RollBack()
+            raise
+        png = export_views(doc, [view], FitDirectionType.Horizontal).get(view.Name)
+        return png, u"" if png else u"Revit did not export an image"
     except Exception as ex:
-        error = u"{}".format(ex)
+        return None, u"{}".format(ex)
     finally:
-        try:
-            tg.RollBack()                    # discard the temporary view and region
-        except Exception:
-            pass
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-    if error:
-        forms.alert(u"Could not render filled region thumbnails:\n\n" + error)
+        group.RollBack()
 
 
 TEMP_MARK = "__2DFB_TEMP__"
@@ -744,18 +868,10 @@ def start_region_sketch(rtype):
         pass
     d = c - o
     base = o + r * d.DotProduct(r) + u * d.DotProduct(u)
-    k = 0.02
-    pts = [base, base + r * k, base + r * k + u * k, base + u * k]
-    loop = CurveLoop()
-    for i in range(4):
-        loop.Append(Line.CreateBound(pts[i], pts[(i + 1) % 4]))
-    loops = List[CurveLoop]()
-    loops.Add(loop)
-
     t = Transaction(doc, "Prepare Filled Region")
     t.Start()
     try:
-        reg = FilledRegion.Create(doc, rtype.Id, view.Id, loops)
+        reg = create_region(doc, view, rtype.Id, base, r, u, 0.02, 0.02)
         p = reg.get_Parameter(BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)
         if p is not None:
             p.Set(TEMP_MARK)
@@ -971,9 +1087,9 @@ XAML = u"""
                     <RowDefinition Height="*"/>
                   </Grid.RowDefinitions>
                   <Grid Grid.Row="0">
-                    <TextBlock Text="No preview" Foreground="#C4C8CF"
+                    <TextBlock x:Name="note" Text="{Binding Note}" Foreground="#C4C8CF"
                                HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                    <Image Source="{Binding Thumb}" Stretch="Uniform" Margin="4"/>
+                    <Image x:Name="thumb" Source="{Binding Thumb}" Stretch="Uniform" Margin="4"/>
                   </Grid>
                   <TextBlock Grid.Row="1" Text="{Binding Name}" TextWrapping="Wrap"
                              MaxHeight="40" FontSize="13" FontWeight="SemiBold"
@@ -1128,7 +1244,7 @@ XAML = u"""
               <Border x:Name="card" Width="190" Height="215" Margin="5"
                       CornerRadius="14" Background="White"
                       BorderBrush="#C4C8CF" BorderThickness="1"
-                      ToolTip="{Binding Key}">
+                      ToolTip="{Binding Tip}">
                 <Grid Margin="10">
                   <Grid.RowDefinitions>
                     <RowDefinition Height="100"/>
@@ -1138,9 +1254,9 @@ XAML = u"""
                     <RowDefinition Height="*"/>
                   </Grid.RowDefinitions>
                   <Grid Grid.Row="0">
-                    <TextBlock Text="No preview" Foreground="#C4C8CF"
+                    <TextBlock x:Name="note" Text="{Binding Note}" Foreground="#C4C8CF"
                                HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                    <Image Source="{Binding Thumb}" Stretch="Uniform" Margin="2"/>
+                    <Image x:Name="thumb" Source="{Binding Thumb}" Stretch="Uniform" Margin="2"/>
                   </Grid>
                   <TextBlock Grid.Row="1" Text="{Binding Name}" TextWrapping="Wrap"
                              MaxHeight="40" FontSize="13" FontWeight="SemiBold"
@@ -1247,7 +1363,7 @@ class BrowserWindow(forms.WPFWindow):
         self.fr_selected_tvi = None
         self.state = state              # remembers group/search/selection between reopenings
         self.result = None              # chosen FamilySymbol
-        self.action = None              # None | "refresh" | "rebuild"
+        self.action = None              # None | "refresh" | "draw_fr"
         self.mode = "folder"            # folder | recent | fav
         self.group = state.get("group")
         self.selected_tvi = None
@@ -1256,12 +1372,121 @@ class BrowserWindow(forms.WPFWindow):
         self.lb_items.AddHandler(Button.ClickEvent, RoutedEventHandler(self.heart_click))
         self.fr_search.Text = state.get("fr_search", u"")
         self.fr_list.AddHandler(Button.ClickEvent, RoutedEventHandler(self.fr_heart_click))
+        self.batch = 3                  # cards per rendering, adjusted to about one second
+        self.load_queued = False
+        for cards in (self.lb_items, self.fr_list):    # also raised by a new filter or window size
+            cards.AddHandler(ScrollViewer.ScrollChangedEvent,
+                             ScrollChangedEventHandler(self.cards_moved))
         self.build_tree()
         self.fr_build_tree()
         self.ready = True
         self.refresh()
         self.fr_refresh()
         self.tabs.SelectedIndex = state.get("tab", 0)
+
+    # ---- thumbnails ------------------------------------------------------
+    def cards_moved(self, sender, args):
+        self.queue_load()
+
+    def queue_load(self):
+        """Call load_step as soon as the window has nothing else to do."""
+        if self.ready and not self.load_queued:
+            self.load_queued = True
+            self.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, Action(self.load_step))
+
+    def load_step(self):
+        """Load some thumbnails, then let the window react before the next step."""
+        if not self.ready:                   # the window was closed
+            return
+        more = False
+        try:
+            more = self.load_some()
+        except Exception as ex:              # an error here must never reach Revit
+            self.txt_status.Text = self.fr_status.Text = u"Thumbnails stopped: {}".format(ex)
+        self.load_queued = False
+        if more:
+            self.queue_load()
+
+    def load_some(self):
+        """Do one short piece of work for the cards on the screen. False when all are done."""
+        cards = self.fr_list if self.tabs.SelectedIndex == 1 else self.lb_items
+        waiting = [(i, c) for i, c in self.cards_on_screen(cards) if not i.done]
+        if not waiting:
+            self.show_status()
+            return False
+
+        started = time.time()
+        untried = [i for i, c in waiting if not i.tried]
+        to_render = [i for i, c in waiting if not i.rendered]
+        if untried:
+            for item in untried:
+                item.tried = True
+                load_quick(item)
+                if time.time() - started > 0.3:
+                    break
+        elif to_render and not RENDERER.problem:
+            was_open = RENDERER.doc is not None
+            to_render = to_render[:self.batch]
+            load_rendered(to_render)
+            if was_open:                     # do not count the time to create the project
+                seconds = max(time.time() - started, 0.01) / len(to_render)
+                self.batch = int(min(max(1.0 / seconds, 1), 12))
+        else:
+            load_slow(waiting[0][0])
+        for item, container in waiting:
+            if item.done:
+                self.show_thumb(cards, item, container)
+        return True
+
+    def cards_on_screen(self, cards):
+        """(item, container) of the cards that are at least partly visible."""
+        found = []
+        for n, item in enumerate(cards.ItemsSource or []):
+            container = cards.ItemContainerGenerator.ContainerFromIndex(n)
+            if container is None or container.ActualHeight == 0:
+                continue
+            top = container.TranslatePoint(Point(0, 0), cards).Y
+            if top > cards.ActualHeight:
+                break
+            if top + container.ActualHeight > 0:
+                found.append((item, container))
+        return found
+
+    def show_thumb(self, cards, item, container):
+        presenter = VisualTreeHelper.GetChild(container, 0)
+        template = cards.ItemTemplate
+        template.FindName("thumb", presenter).Source = item.Thumb
+        template.FindName("note", presenter).Text = item.Note
+        template.FindName("card", presenter).ToolTip = item.Tip
+        if cards.SelectedItem is item and cards is self.fr_list:
+            self.fr_show_detail(item)
+
+    def show_status(self):
+        for label, items, text in (
+                (self.txt_status, self.items, u"{} detail item families in project"),
+                (self.fr_status, self.fr_items, u"{} filled region types in project")):
+            label.Text = text.format(len(items))
+            lines = [u"{}: {}".format(i.Name, i.Problem) for i in items if i.Problem]
+            if lines:
+                label.Text += u"  \u2022  {} without preview (hover for details)".format(len(lines))
+            if len(lines) > 20:
+                lines[20:] = [u"... and {} more".format(len(lines) - 20)]
+            lines.append(u"Project read in {collect_time:.1f} s. Thumbnails: {cache} from cache, "
+                         u"{revit} from Revit, {render} rendered in {render_time:.1f} s, "
+                         u"{slow} the slow way in {slow_time:.1f} s".format(**STATS))
+            if RENDERER.problem:
+                lines.append(u"Temporary project not available: " + RENDERER.problem)
+            label.ToolTip = u"\n".join(lines)
+
+    def rebuild(self, folder, items):
+        """Forget the thumbnails of one tab. They are loaded again when they are visible."""
+        remove_files(folder)
+        THUMBS.clear()
+        for item in items:
+            item.reset()
+        self.refresh()
+        self.fr_refresh()
+        self.queue_load()
 
     # ---- tree ------------------------------------------------------------
     def build_tree(self):
@@ -1334,15 +1559,7 @@ class BrowserWindow(forms.WPFWindow):
         else:
             self.txt_folder.Text = u"All Detail Items"
         self.txt_count.Text = u"{} items".format(len(shown))
-        self.txt_status.Text = u"{} detail item families in project".format(len(self.items))
-        failed = [i for i in self.items if i.Problem]
-        if failed:
-            self.txt_status.Text += u"  \u2022  {} without preview (hover for details)".format(
-                len(failed))
-            lines = [u"{}: {}".format(i.Name, i.Problem) for i in failed[:20]]
-            if len(failed) > 20:
-                lines.append(u"... and {} more".format(len(failed) - 20))
-            self.txt_status.ToolTip = u"\n".join(lines)
+        self.show_status()
 
     # ---- types panel -----------------------------------------------------
     def refresh_types(self):
@@ -1453,15 +1670,13 @@ class BrowserWindow(forms.WPFWindow):
         if self.mode == "fav":
             self.refresh()
 
-    # Refresh / Rebuild close the window; the main loop does the API work
-    # outside the dialog, then reopens it.
+    # Refresh closes the window; the main loop reads the project again and reopens it.
     def refresh_click(self, sender, args):
         self.action = "refresh"
         self.Close()
 
     def rebuild_click(self, sender, args):
-        self.action = "rebuild"
-        self.Close()
+        self.rebuild(THUMB_DIR, self.items)
 
     def _accept(self):
         fam = self.lb_items.SelectedItem
@@ -1488,6 +1703,7 @@ class BrowserWindow(forms.WPFWindow):
         self._accept()
 
     def window_closing(self, sender, args):
+        self.ready = False              # stops load_step
         try:
             self.state["tab"] = self.tabs.SelectedIndex     # reopen on the same tab
         except Exception:
@@ -1562,7 +1778,6 @@ class BrowserWindow(forms.WPFWindow):
         else:
             self.fr_folder.Text = u"All Filled Regions"
         self.fr_count.Text = u"{} types".format(len(shown))
-        self.fr_status.Text = u"{} filled region types in project".format(len(self.fr_items))
 
     def fr_show_detail(self, it):
         if it is None:
@@ -1650,8 +1865,7 @@ class BrowserWindow(forms.WPFWindow):
             pass
 
     def fr_rebuild_click(self, sender, args):
-        self.action = "rebuild_fr"
-        self.Close()
+        self.rebuild(REGION_THUMB_DIR, self.fr_items)
 
     def _fr_accept(self):
         it = self.fr_list.SelectedItem
@@ -1704,39 +1918,34 @@ delete_temp_regions(doc)        # clean up any leftover temporary region
 settings = load_settings()
 state = {"group": None, "search": u"", "selected": None, "type": None,
          "tab": 0, "fr_group": None, "fr_search": u"", "fr_selected": None}
-rebuild = False
-rebuild_fr = False
+for folder in (THUMB_DIR, REGION_THUMB_DIR):
+    if not os.path.isdir(folder):
+        os.makedirs(folder)
 
-while True:
-    infos = collect_families()
-    ensure_thumbs(infos, rebuild=rebuild)      # all API work happens here, outside the dialog
-    rebuild = False
-    rinfos = collect_regions()
-    ensure_region_thumbs(rinfos, rebuild=rebuild_fr)
-    rebuild_fr = False
+try:
+    while True:
+        started = time.time()
+        infos = collect_families()
+        rinfos = collect_regions()
+        win = BrowserWindow(settings, [FamItem(i) for i in infos], state,
+                            [RegionItem(i) for i in rinfos])
+        STATS["collect_time"] = time.time() - started
+        win.ShowDialog()
 
-    win = BrowserWindow(settings, [FamItem(i) for i in infos], state,
-                        [RegionItem(i) for i in rinfos])
-    win.ShowDialog()
-
-    if win.action == "refresh":
-        THUMBS.clear()
-        continue
-    if win.action == "rebuild":
-        rebuild = True
-        continue
-    if win.action == "rebuild_fr":
-        rebuild_fr = True
-        continue
-    if win.action == "draw_fr":
-        if win.fr_result is not None:
+        if win.action == "refresh":
+            THUMBS.clear()
+            continue
+        if win.action == "draw_fr":
+            RENDERER.close()
             try:
                 start_region_sketch(win.fr_result)
             except Exception as ex:
                 forms.alert(u"Could not start the Filled Region sketch:\n\n{}".format(ex))
                 continue
-        break                    # end the script so Revit can run the sketch command
-    if win.result is None:
-        break
+            break                    # end the script so Revit can run the sketch command
+        if win.result is None:
+            break
 
-    place_symbol(win.result)
+        place_symbol(win.result)
+finally:
+    RENDERER.close()

@@ -10,11 +10,13 @@ Usage:
 
 Notes:
 - Search matches family names and type names.
-- Thumbnails use Revit's own preview image. Families without one are opened in
-  the background on the first run, which can take a while.
+- The window opens right away. Thumbnails load for the cards on the screen, a few
+  at a time, and are kept for the next run.
+- Missing thumbnails are rendered in a temporary project that is never saved. If
+  that fails, the family is opened in the background, which is slower.
 - A changed family gets a new thumbnail after the project is saved. Click
   **Rebuild Thumbnails** to update it sooner.
-- Hover the status line to see which families have no preview and why.
+- Hover the status line to see which items have no preview and how long loading took.
 - If Revit cannot start the sketch for a type directly, a tiny temporary region
   marked `__2DFB_TEMP__` in Comments is added to the active view and removed after
   the sketch. This adds two Undo steps.
