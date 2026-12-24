@@ -1,13 +1,11 @@
-# -*- coding: utf-8 -*-
-"""Filter Sheets by a text parameter (default 'TT_SET'), then bulk-edit
-Sheet Number / Sheet Name.
+Filter sheets by a parameter, then edit Sheet Number and Sheet Name in bulk.
 
-Workflow:
-    1. Collect all ViewSheet in the document.
-    2. Ask for the parameter name to filter by (default "TT_SET").
-       - If left empty, ALL sheets in the model are used (no filter).
-    3. Read distinct values of that parameter and let the user pick one
-       or more values to filter by (multi-select).
-    4. Show an editable grid (DataGridView) with Sheet Number / Sheet Name.
-    5. On "Apply", write changes back inside a Transaction.
-"""
+Usage:
+- Enter a parameter name to filter by, or leave it empty to use all sheets.
+- If a parameter was entered, select one or more of its values.
+- Edit Sheet Number / Sheet Name in the table, then click **Apply**.
+
+Notes:
+- Empty values and duplicate numbers in the table are rejected.
+- Sheet numbers can be swapped between sheets in one run.
+- If an error occurs, all changes are rolled back.
