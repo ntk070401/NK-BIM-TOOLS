@@ -47,6 +47,7 @@ MAX_MIDSPAN_SHIFT = MAX_MIDSPAN_SHIFT_MM * FT_PER_MM
 IN_PLANE_COS = math.cos(math.radians(IN_PLANE_TOL_DEG))
 COL_TOL = COLUMN_ALIGN_TOL_MM * FT_PER_MM
 MIN_FIX = MIN_FIX_MM * FT_PER_MM
+MIN_BRACE_LENGTH = 1.0            # feet: a fix that makes a brace shorter than this is not applied
 BIC_FRAMING = DB.BuiltInCategory.OST_StructuralFraming
 BIC_COLUMNS = DB.BuiltInCategory.OST_StructuralColumns
 
@@ -434,6 +435,10 @@ def collect_braces():
 
 
 def analyse(braces):
+    """Return (items to fix, unresolved, details).
+
+    unresolved is a list of (brace, reasons) for ends that are left unchanged.
+    """
     items, unresolved, details = [], [], {}
     for br in braces:
         ln = line_of(br)
@@ -441,19 +446,24 @@ def analyse(braces):
         bid = eid_int(br.Id)
         w0, info0 = find_workpoint(p0, p1, bid)
         w1, info1 = find_workpoint(p1, p0, bid)
-        if w0 is None or w1 is None:
-            unresolved.append(br)
+        reasons = ["{}: {}".format(tag, info)
+                   for tag, w, info in (("start", w0, info0), ("end", w1, info1)) if w is None]
         t0 = w0 if w0 is not None else p0
         t1 = w1 if w1 is not None else p1
         lines = []
         for tag, p, other, t, info in (("start", p0, p1, t0, info0), ("end", p1, p0, t1, info1)):
             if p.DistanceTo(t) > MIN_FIX:
                 lines.append("  {}: {} -> {}".format(tag, info, deviation_text(p, t, other)))
-            elif t is p and info.startswith(("no ", "beam")):
+            elif t is p:
                 lines.append("  {}: {}".format(tag, info))
-        details[bid] = lines
         dev = max(p0.DistanceTo(t0), p1.DistanceTo(t1))
-        if dev > MIN_FIX and t0.DistanceTo(t1) > 1.0:
+        if dev > MIN_FIX and t0.DistanceTo(t1) <= MIN_BRACE_LENGTH:
+            reasons = ["both ends would move to almost the same point"]
+            lines = ["  " + reasons[0]]
+        if reasons:
+            unresolved.append((br, reasons))
+        details[bid] = lines
+        if dev > MIN_FIX and t0.DistanceTo(t1) > MIN_BRACE_LENGTH:
             items.append((br, t0, t1, dev))
         elif ALLOW_JOIN and join_disallowed(br):
             items.append((br, p0, p1, 0.0))
@@ -462,7 +472,8 @@ def analyse(braces):
 
 def run_check(braces, items, unresolved, details):
     items = [i for i in items if i[3] > MIN_FIX]
-    flagged = [i[0] for i in items] + [u for u in unresolved if u not in [i[0] for i in items]]
+    off_ids = set(eid_int(i[0].Id) for i in items)
+    flagged = [i[0] for i in items] + [u for u, _ in unresolved if eid_int(u.Id) not in off_ids]
     if not flagged:
         forms.alert("All {} vertical brace(s) are on their work points.".format(len(braces)))
         return
@@ -482,7 +493,7 @@ def run_check(braces, items, unresolved, details):
     forms.alert(msg, sub_msg="\n".join(report))
 
 
-def run_fix(items, unresolved):
+def run_fix(braces, items, unresolved):
     failed = []
     if items:
         t = DB.Transaction(doc, "Fix Brace Workpoints")
@@ -534,12 +545,23 @@ def run_fix(items, unresolved):
             raise
 
     show_unresolved = REPORT_UNRESOLVED_ENDS and unresolved
+    failed_ids = set(eid_int(br.Id) for br, _ in failed)
+    done = [i for i in items if eid_int(i[0].Id) not in failed_ids]
+    n_moved = len([i for i in done if i[3] > MIN_FIX])
+    lines = ["{} of {} brace(s) moved to their work points.".format(n_moved, len(braces))]
+    if len(done) > n_moved:
+        lines.append("{} brace(s) were in place and got join allowed again.".format(
+            len(done) - n_moved))
     if not failed and not show_unresolved:
+        if not items:
+            lines = ["All {} brace(s) are already on their work points.".format(len(braces))]
+        forms.alert("\n".join(lines), title="Fix Brace Workpoint", warn_icon=False)
         return
 
-    problem = [f[0] for f in failed] + [u for u in unresolved if show_unresolved]
+    problem = [f[0] for f in failed]
+    if show_unresolved:
+        problem += [u for u, _ in unresolved if eid_int(u.Id) not in failed_ids]
     select(problem)
-    lines = []
     if failed:
         lines.append("{} brace(s) could not be fixed:".format(len(failed)))
         for br, reason in failed[:15]:
@@ -547,8 +569,11 @@ def run_fix(items, unresolved):
         if len(failed) > 15:
             lines.append("  ... (+{} more)".format(len(failed) - 15))
     if show_unresolved:
-        lines.append("{} brace(s) have an end with no beam/column within {:.0f} mm (end left unchanged).".format(
-            len(unresolved), SEARCH_RADIUS_MM))
+        lines.append("{} brace(s) have an end that was left unchanged:".format(len(unresolved)))
+        for br, reasons in unresolved[:15]:
+            lines.append("  {} - {}".format(eid_int(br.Id), "; ".join(reasons)))
+        if len(unresolved) > 15:
+            lines.append("  ... (+{} more)".format(len(unresolved) - 15))
     forms.alert("\n".join(lines), sub_msg="Affected braces are now selected.")
 
 
@@ -567,7 +592,7 @@ def main():
     if mode == "Check only":
         run_check(braces, items, unresolved, details)
     else:
-        run_fix(items, unresolved)
+        run_fix(braces, items, unresolved)
 
 
 main()
