@@ -17,6 +17,7 @@ workflows, working toward a complete BIM automation toolkit for modeling process
 | Tool | Description |
 |---|---|
 | [Brace - Fix workpoint](Brace%20-%20Fix%20workpoint/) | Check vertical braces and snap their ends back to the work points |
+| [Detail - 2D components browser](Detail%20-%202D%20components%20browser/) | Browse Detail Items and Filled Region types by thumbnail, then place or sketch them |
 | [Grids - Editing](Grids%20-%20Editing/) | Copy grid and level extents, bubbles and elbows to other views |
 | [Import - Table from Excel to Revit](Import%20-%20Table%20from%20Excel%20to%20Revit/) | Create a table in the active view from cells copied from Excel |
 | [Selection - Link selection box](Selection%20-%20Link%20selection%20box/) | Create a 3D section box around elements picked in a linked model |
