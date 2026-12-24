@@ -6,6 +6,7 @@ Usage:
 - Edit Sheet Number / Sheet Name in the table, then click **Apply**.
 
 Notes:
-- Empty values and duplicate numbers in the table are rejected.
+- Empty values and duplicate numbers are rejected, including numbers used by
+  sheets that the filter leaves out of the table.
 - Sheet numbers can be swapped between sheets in one run.
 - If an error occurs, all changes are rolled back.
