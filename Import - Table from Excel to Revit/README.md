@@ -1,17 +1,16 @@
-""Create a grid table (detail lines + text notes) in the active view
-from data copied from Excel (Ctrl+C on a selected range).
+Create a table (detail lines + text notes) in the active view from cells
+copied from Excel.
 
-Reads Excel's HTML clipboard format to preserve:
-  - merged cells (colspan/rowspan)
-  - text alignment
-  - actual column widths / row heights (from Excel's <col>/<tr> style)
+Usage:
+- Select a range in Excel and press Ctrl+C.
+- Run the tool, then choose a line style and a Text Note Type.
+- Pick the top-left corner of the table.
 
-Table geometry is scaled by the current view's Scale so the printed
-size on paper matches what you type in inches, regardless of the
-view's drawing scale at creation time. (Note: this is a one-time
-scale-correct creation; if you change the view scale afterwards,
-the table will NOT auto-resize - you would need to recreate it.)
+Keeps merged cells, text alignment, column widths, row heights and
+bold / italic / underline.
 
-Falls back to plain tab-separated text (uniform cell size, no merge,
-no alignment) if Excel HTML clipboard data is not available. -->
-""
+Notes:
+- The table is sized for the current view scale and the text size of the
+  chosen Text Note Type. If the view scale changes later, recreate the table.
+- If Excel formatting is not available on the clipboard, a plain table with
+  uniform cells is created instead.

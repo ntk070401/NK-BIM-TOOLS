@@ -14,6 +14,14 @@ workflows, working toward a complete BIM automation toolkit for modeling process
 
 ## Tools
 
+| Tool | Description |
+|---|---|
+| [Brace - Fix workpoint](Brace%20-%20Fix%20workpoint/) | Check vertical braces and snap their ends back to the work points |
+| [Grids - Editing](Grids%20-%20Editing/) | Copy grid and level extents, bubbles and elbows to other views |
+| [Import - Table from Excel to Revit](Import%20-%20Table%20from%20Excel%20to%20Revit/) | Create a table in the active view from cells copied from Excel |
+| [Selection - Link selection box](Selection%20-%20Link%20selection%20box/) | Create a 3D section box around elements picked in a linked model |
+| [Sheet - Editing](Sheet%20-%20Editing/) | Filter sheets and edit their numbers and names in bulk |
+
 ## Notes
 These tools are under active development while learning — expect ongoing 
 updates and refactoring.
