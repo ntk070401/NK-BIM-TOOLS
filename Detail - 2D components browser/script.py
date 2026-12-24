@@ -491,6 +491,20 @@ def collect_regions():
     return sorted(out, key=lambda i: i.Name.lower())
 
 
+REGION_FAILED = set()    # paths of thumbnails that Revit could not export in this run
+
+
+def region_thumb_missing(info):
+    """True when the thumbnail must be rendered. An empty file is a failed export."""
+    path = region_thumb_path(info)
+    if path in REGION_FAILED:
+        return False                    # tried already: try again the next time the tool runs
+    try:
+        return os.path.getsize(path) == 0
+    except Exception:
+        return True
+
+
 def region_thumb_path(info):
     safe = re.sub(r'[\\/:*?"<>|]+', u"_", info.Name).strip() or u"region"
     h = hashlib.md5((info.Name + u"|" + info.Sig).encode("utf-8")).hexdigest()[:8]
@@ -591,7 +605,8 @@ def ensure_region_thumbs(infos, rebuild=False):
                     os.remove(os.path.join(REGION_THUMB_DIR, fn))
                 except OSError:
                     pass
-    missing = [i for i in infos if not os.path.exists(region_thumb_path(i))]
+        REGION_FAILED.clear()
+    missing = [i for i in infos if region_thumb_missing(i)]
     if not missing or doc.IsReadOnly:
         return
     vft = None
@@ -631,8 +646,11 @@ def ensure_region_thumbs(infos, rebuild=False):
                         t.RollBack()
                         raise
                 png = _export_view_png(view, tmp_dir)
+                if not png:
+                    REGION_FAILED.add(region_thumb_path(info))
+                    continue
                 with open(region_thumb_path(info), "wb") as f:
-                    f.write(png or b"")
+                    f.write(png)
     except Exception as ex:
         error = u"{}".format(ex)
     finally:
