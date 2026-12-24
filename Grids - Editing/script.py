@@ -206,24 +206,34 @@ def is_valid_target_view(view):
             return False
     except Exception:
         pass
-    if not are_parallel_views(SOURCE_VIEW, view):
-        return False
-    if not has_same_scale(view):
-        return False
-    return True
+    return are_parallel_views(SOURCE_VIEW, view)
 
 
 def get_compatible_views():
+    """Return (compatible views, number of views left out by their scale only)."""
     views = []
+    other_scale = 0
     collector = DB.FilteredElementCollector(DOC).OfClass(DB.View)
     for view in collector:
         try:
-            if is_valid_target_view(view):
+            if not is_valid_target_view(view):
+                continue
+            if has_same_scale(view):
                 views.append(view)
+            else:
+                other_scale += 1
         except Exception:
             continue
     views.sort(key=lambda x: x.Name)
-    return views
+    return views, other_scale
+
+
+def other_scale_text(count):
+    """Tell how many views are missing from the table because of their scale."""
+    if not count:
+        return u""
+    return (u"\n{0} other matching view(s) are not listed because their scale "
+            u"is different.".format(count))
 
 
 
@@ -558,8 +568,11 @@ def ensure_leader(datum, datum_end, view, leader_data):
     return True
 
 
-def place_leader(datum, datum_end, view, leader_data, source_curve):
-    """Write the elbow and label position. Returns True when already correct."""
+def place_leader(datum, datum_end, view, leader_data, source_curve, write=True):
+    """Write the elbow and label position. Returns True when already correct.
+
+    With write=False the position is only checked.
+    """
     leader = get_leader(datum, datum_end, view)
     if leader is None:
         raise Exception("Revit did not create an elbow in this view")
@@ -579,6 +592,9 @@ def place_leader(datum, datum_end, view, leader_data, source_curve):
             return True
     except Exception:
         pass
+
+    if not write:
+        return False
 
     # Writing to the live Leader object updates the model directly.
     leader.Elbow = elbow
@@ -605,14 +621,15 @@ def regenerate():
 # -------------------------------------------------------------------- UI
 
 def choose_target_views():
-    compatible = get_compatible_views()
+    compatible, other_scale = get_compatible_views()
     if not compatible:
         source_scale = get_view_scale(SOURCE_VIEW)
         scale_text = u"1:{0}".format(source_scale) if source_scale else u"unknown"
         forms.alert(
             u"No compatible target views were found.\n\n"
             u"Target views must be the same view type as the active view, "
-            u"parallel to it and drawn at the same scale ({0}).".format(scale_text),
+            u"parallel to it and drawn at the same scale ({0}).".format(scale_text)
+            + other_scale_text(other_scale),
             exitscript=True,
         )
 
@@ -622,9 +639,9 @@ def choose_target_views():
     )
 
     if choice == SELECT_ALL:
-        return show_view_picker(compatible, True), SELECT_ALL
+        return show_view_picker(compatible, True, other_scale), SELECT_ALL
     if choice == SELECT_MANUALLY:
-        return show_view_picker(compatible, False), SELECT_MANUALLY
+        return show_view_picker(compatible, False, other_scale), SELECT_MANUALLY
     return [], None
 
 
@@ -1096,7 +1113,7 @@ class ViewPickerWindow(forms.WPFWindow):
         return views
 
 
-def show_view_picker(views, checked):
+def show_view_picker(views, checked, other_scale):
     table, views_by_key = build_view_table(views, checked)
     source_scale = get_view_scale(SOURCE_VIEW)
     title_text = (
@@ -1111,7 +1128,7 @@ def show_view_picker(views, checked):
         len(views),
         get_scope_box_name(SOURCE_VIEW) or u"none",
         len([v for v in views if get_primary_view(v) is not None]),
-    )
+    ) + other_scale_text(other_scale)
 
     window = ViewPickerWindow(table, views_by_key, title_text)
     window.ShowDialog()
@@ -1253,7 +1270,7 @@ def main():
             # regeneration, which is why a verification loop replaces the
             # manual second run of the tool.
             pending = elbow_jobs
-            for attempt in range(MAX_ELBOW_PASSES):
+            for _ in range(MAX_ELBOW_PASSES):
                 if not pending:
                     break
 
@@ -1267,13 +1284,24 @@ def main():
                             datum, datum_end, view, data[key], data["curve"])
                         if not already_correct:
                             still_pending.append((data, view, datum_end, key))
-                    except Exception as error:
-                        if attempt == MAX_ELBOW_PASSES - 1:
-                            log.add(datum, view, "elbow", error)
+                    except Exception:
+                        # Try again after the next regeneration.
+                        still_pending.append((data, view, datum_end, key))
 
                 pending = still_pending
 
             regenerate()
+
+            # Report every elbow that is still missing or in the wrong place.
+            for data, view, datum_end, key in pending:
+                datum = data["datum"]
+                try:
+                    if not place_leader(datum, datum_end, view, data[key],
+                                        data["curve"], write=False):
+                        log.add(datum, view, "elbow",
+                                "Revit moved the elbow away from the source position")
+                except Exception as error:
+                    log.add(datum, view, "elbow", error)
 
     failures = log.notes + log.failures
 

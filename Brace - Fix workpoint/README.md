@@ -7,6 +7,7 @@ Usage:
 - **Fix workpoints** moves the brace ends. A single Undo reverts it.
 
 Notes:
-- Pinned braces and ends with no beam or column nearby are reported, not moved.
+- A summary shows how many braces were moved. Pinned braces and ends that were
+  left unchanged are listed with the reason.
 - Revit warnings raised while fixing are suppressed.
 - Search radius and other settings are at the top of `script.py`.
