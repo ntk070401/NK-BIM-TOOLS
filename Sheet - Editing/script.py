@@ -10,7 +10,9 @@ from System.Windows.Forms import (
     DataGridViewAutoSizeRowsMode, Button, Label, FlowLayoutPanel, FlowDirection,
     AutoSizeMode, Padding, DockStyle, DataGridViewAutoSizeColumnsMode,
     MessageBox, MessageBoxButtons, MessageBoxIcon, DialogResult,
-    FormStartPosition, FlatStyle, BorderStyle, AutoScaleMode, Screen
+    FormStartPosition, FlatStyle, BorderStyle, AutoScaleMode, Screen,
+    CheckBox, Clipboard, ComboBox, ComboBoxStyle, DataGridViewClipboardCopyMode,
+    Keys, TextBox, AnchorStyles
 )
 from System.Drawing import (
     Size, SizeF, Point, Font, FontStyle, Color, ContentAlignment
@@ -83,6 +85,54 @@ def find_hidden_conflicts(rows, hidden_sheets):
         (number, hidden_names[number])
         for _, number, _ in rows if number in hidden_names
     ]
+
+
+def parse_clipboard_table(text):
+    """Split text copied from Excel into rows of cell texts.
+
+    Excel puts a cell in double quotes when it contains a line break, a tab or
+    a quote. Line breaks inside a cell become spaces: sheets cannot hold them.
+    """
+    rows, row, cell = [], [], ""
+    quoted = False
+    i = 0
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    while i < len(text):
+        ch = text[i]
+        if quoted:
+            if ch == '"' and text[i + 1:i + 2] == '"':
+                cell += '"'
+                i += 1
+            elif ch == '"':
+                quoted = False
+            else:
+                cell += ch
+        elif ch == '"' and not cell and closes_quote(text, i):
+            quoted = True
+        elif ch in "\t\n":
+            row.append(cell)
+            cell = ""
+            if ch == "\n":
+                rows.append(row)
+                row = []
+        else:
+            cell += ch
+        i += 1
+    if cell or row:
+        rows.append(row + [cell])
+    return [[" ".join(c.split()) for c in r] for r in rows]
+
+
+def closes_quote(text, start):
+    """True when the quote at start opens a quoted cell, not a text such as "A" type."""
+    end = re.compile(r'"(?:[^"]|"")*"(?=[\t\n]|$)').match(text, start)
+    return end is not None
+
+
+def replace_text(text, find, replacement, match_case):
+    """Replace every occurrence of find. The search text is not a pattern."""
+    flags = 0 if match_case else re.IGNORECASE
+    return re.compile(re.escape(find), flags).sub(lambda m: replacement, text)
 
 
 def collect_sheets():
@@ -158,6 +208,10 @@ class SheetEditForm(Form):
     COLOR_APPLY_BTN = Color.FromArgb(39, 174, 96)     # green
     COLOR_CANCEL_BTN = Color.FromArgb(149, 165, 166)  # gray
     COLOR_TITLE_BG = Color.FromArgb(45, 62, 80)
+    COLOR_CHANGED = Color.FromArgb(255, 243, 205)     # light yellow
+
+    EDIT_COLUMNS = ("SheetNumber", "SheetName")
+    REPLACE_IN = ("Sheet Name", "Sheet Number", "Both")
 
     def __init__(self, sheets, hidden_sheets):
         Form.__init__(self)
@@ -178,6 +232,9 @@ class SheetEditForm(Form):
         self.StartPosition = FormStartPosition.CenterScreen
         self.Font = Font("Segoe UI", 9)
         self.BackColor = Color.White
+
+        # Docked last-added first: title, info line, then find and replace.
+        self.Controls.Add(self.make_find_bar())
 
         # ---- Title bar (colored header strip with context info) ----
         title_panel = Label()
@@ -200,8 +257,6 @@ class SheetEditForm(Form):
         )
         subtitle.TextAlign = ContentAlignment.MiddleLeft
         self.Controls.Add(subtitle)
-        # Docked last-added first, so the title goes in after the subtitle to
-        # end up above it.
         self.Controls.Add(title_panel)
 
         # ---- Grid ----
@@ -216,7 +271,8 @@ class SheetEditForm(Form):
         self.grid.BackgroundColor = Color.White
         self.grid.GridColor = Color.FromArgb(224, 224, 224)
         self.grid.SelectionMode = DataGridViewSelectionMode.CellSelect
-        self.grid.MultiSelect = False
+        self.grid.MultiSelect = True
+        self.grid.ClipboardCopyMode = DataGridViewClipboardCopyMode.EnableWithoutHeaderText
         # row and header heights follow the font, so they fit at any scaling
         self.grid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells
         self.grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize
@@ -263,6 +319,10 @@ class SheetEditForm(Form):
 
         for sh in sheets:
             self.grid.Rows.Add(id_key(sh.Id), sh.SheetNumber, sh.Name)
+        self.originals = dict(
+            (id_key(sh.Id), (sh.SheetNumber, sh.Name)) for sh in sheets)
+        self.grid.CellValueChanged += self.on_cell_changed
+        self.grid.KeyDown += self.on_grid_key
 
         self.Controls.Add(self.grid)
         self.grid.BringToFront()
@@ -308,9 +368,132 @@ class SheetEditForm(Form):
         button_panel.Controls.Add(btn_cancel)
         button_panel.Controls.Add(btn_apply)
 
+        self.status = Label()
+        self.status.AutoSize = True
+        self.status.Anchor = AnchorStyles.Left
+        self.status.ForeColor = Color.FromArgb(80, 80, 80)
+        self.status.Margin = Padding(0, 0, 16, 0)
+        self.status.Text = "Tip: copy cells in Excel, select the first cell here and press Ctrl+V."
+        button_panel.Controls.Add(self.status)
+
         self.Load += self.on_load
         self.ResumeLayout(False)
         self.PerformLayout()
+
+    # ---- Find and replace, paste from Excel ----
+    def make_find_bar(self):
+        bar = FlowLayoutPanel()
+        bar.Dock = DockStyle.Top
+        bar.AutoSize = True
+        bar.AutoSizeMode = AutoSizeMode.GrowAndShrink
+        bar.Padding = Padding(8, 6, 8, 6)
+
+        self.find_box = TextBox()
+        self.replace_box = TextBox()
+        self.replace_in = ComboBox()
+        self.replace_in.DropDownStyle = ComboBoxStyle.DropDownList
+        for name in self.REPLACE_IN:
+            self.replace_in.Items.Add(name)
+        self.replace_in.SelectedIndex = 0
+        self.match_case = CheckBox()
+        self.match_case.Text = "Match case"
+        self.selected_only = CheckBox()
+        self.selected_only.Text = "Selected cells only"
+        btn_replace = Button()
+        btn_replace.Text = "Replace All"
+        btn_replace.Click += self.on_replace
+
+        for text, control, width in (
+                ("Find", self.find_box, 170), ("Replace with", self.replace_box, 170),
+                ("In", self.replace_in, 120), (None, self.match_case, 0),
+                (None, self.selected_only, 0), (None, btn_replace, 0)):
+            target = bar
+            if text:
+                # keep the label and its box together when the bar wraps
+                target = FlowLayoutPanel()
+                target.AutoSize = True
+                target.AutoSizeMode = AutoSizeMode.GrowAndShrink
+                target.WrapContents = False
+                target.Margin = Padding(0)
+                bar.Controls.Add(target)
+                label = Label()
+                label.Text = text
+                label.AutoSize = True
+                label.Anchor = AnchorStyles.Left
+                label.Margin = Padding(0, 0, 4, 0)
+                target.Controls.Add(label)
+            if width:
+                control.Width = width
+            else:
+                control.AutoSize = True
+            control.Anchor = AnchorStyles.Left
+            control.Margin = Padding(0, 3, 12, 3)
+            target.Controls.Add(control)
+        return bar
+
+    def on_cell_changed(self, sender, args):
+        """Mark cells that differ from the model."""
+        if args.RowIndex < 0:
+            return
+        row = self.grid.Rows[args.RowIndex]
+        old = self.originals[int(row.Cells["ElementId"].Value)]
+        for name, old_value in zip(self.EDIT_COLUMNS, old):
+            cell = row.Cells[name]
+            changed = (cell.Value or "") != old_value
+            cell.Style.BackColor = self.COLOR_CHANGED if changed else Color.Empty
+
+    def on_grid_key(self, sender, args):
+        if args.Control and args.KeyCode == Keys.V:
+            args.Handled = True
+            self.paste(Clipboard.GetText() if Clipboard.ContainsText() else "")
+
+    def paste(self, text):
+        """Paste cells copied from Excel. One value fills every selected cell."""
+        table = parse_clipboard_table(text)
+        cells = [c for c in self.grid.SelectedCells if not c.ReadOnly]
+        if not table or not cells:
+            self.status.Text = "Nothing to paste. Copy cells in Excel and select a cell here."
+            return
+        if len(table) == 1 and len(table[0]) == 1:
+            for cell in cells:
+                cell.Value = table[0][0]
+            self.status.Text = "Pasted into {} cell(s).".format(len(cells))
+            return
+
+        top = min(c.RowIndex for c in cells)
+        left = self.EDIT_COLUMNS.index(
+            self.grid.Columns[min(c.ColumnIndex for c in cells)].Name)
+        names = self.EDIT_COLUMNS[left:]
+        rows = table[:self.grid.Rows.Count - top]
+        for offset, values in enumerate(rows):
+            for name, value in zip(names, values):
+                self.grid.Rows[top + offset].Cells[name].Value = value
+        self.status.Text = "Pasted {} row(s).".format(len(rows))
+        if len(table) > len(rows):
+            self.status.Text += " {} row(s) did not fit.".format(len(table) - len(rows))
+        if max(len(r) for r in table) > len(names):
+            self.status.Text += " Extra columns were ignored."
+
+    def on_replace(self, sender, args):
+        find = self.find_box.Text
+        if not find:
+            self.status.Text = "Type the text to find first."
+            return
+        self.grid.EndEdit()
+        names = {"Sheet Name": ("SheetName",), "Sheet Number": ("SheetNumber",)}.get(
+            self.replace_in.SelectedItem, self.EDIT_COLUMNS)
+        if self.selected_only.Checked:
+            cells = [c for c in self.grid.SelectedCells if c.OwningColumn.Name in names]
+        else:
+            cells = [row.Cells[name] for row in self.grid.Rows for name in names]
+        count = 0
+        for cell in cells:
+            old = cell.Value or ""
+            new = replace_text(old, find, self.replace_box.Text, self.match_case.Checked)
+            if new != old:
+                cell.Value = new
+                count += 1
+        self.status.Text = "Replaced in {} cell(s).".format(count)
 
     def on_load(self, sender, args):
         """Shrink the scaled window if it does not fit the current screen."""
