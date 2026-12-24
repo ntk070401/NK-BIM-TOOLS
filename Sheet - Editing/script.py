@@ -188,7 +188,6 @@ class SheetEditForm(Form):
         title_panel.Font = Font("Segoe UI", 12, FontStyle.Bold)
         title_panel.Text = "  Edit Sheets"
         title_panel.TextAlign = ContentAlignment.MiddleLeft
-        self.Controls.Add(title_panel)
 
         subtitle = Label()
         subtitle.Dock = DockStyle.Top
@@ -201,6 +200,9 @@ class SheetEditForm(Form):
         )
         subtitle.TextAlign = ContentAlignment.MiddleLeft
         self.Controls.Add(subtitle)
+        # Docked last-added first, so the title goes in after the subtitle to
+        # end up above it.
+        self.Controls.Add(title_panel)
 
         # ---- Grid ----
         self.grid = DataGridView()
