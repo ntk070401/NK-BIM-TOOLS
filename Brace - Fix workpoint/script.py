@@ -352,9 +352,11 @@ class _SwallowWarnings(DB.IFailuresPreprocessor):
 
 
 def set_joins(el, allow):
+    """Allow/disallow join at both ends; allow is a bool or a [start, end] pair of bools."""
+    flags = allow if isinstance(allow, list) else [allow, allow]
     for end in (0, 1):
         try:
-            if allow:
+            if flags[end]:
                 StructuralFramingUtils.AllowJoinAtEnd(el, end)
             else:
                 StructuralFramingUtils.DisallowJoinAtEnd(el, end)
@@ -362,14 +364,19 @@ def set_joins(el, allow):
             pass
 
 
-def join_disallowed(el):
+def join_states(el):
+    """[start, end] join-allowed flags; an end that cannot be read counts as allowed."""
+    states = []
     for end in (0, 1):
         try:
-            if not StructuralFramingUtils.IsJoinAllowedAtEnd(el, end):
-                return True
+            states.append(StructuralFramingUtils.IsJoinAllowedAtEnd(el, end))
         except Exception:
-            pass
-    return False
+            states.append(True)
+    return states
+
+
+def join_disallowed(el):
+    return not all(join_states(el))
 
 
 def ends_on_target(el, t0, t1):
@@ -489,6 +496,7 @@ def run_fix(items, unresolved):
                 if br.Pinned:
                     failed.append((br, "pinned"))
                     continue
+                joins_before = join_states(br)
                 try:
                     if RESET_BRACE_JUSTIFICATION:
                         reset_justification(br)
@@ -497,6 +505,8 @@ def run_fix(items, unresolved):
                     br.Location.Curve = DB.Line.CreateBound(t0, t1)
                     applied.append((br, t0, t1))
                 except Exception as ex:
+                    # the move failed: do not leave the brace with its joins released
+                    set_joins(br, True if ALLOW_JOIN else joins_before)
                     failed.append((br, str(ex)))
             doc.Regenerate()
 
