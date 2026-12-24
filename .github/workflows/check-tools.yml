@@ -1,0 +1,48 @@
+name: Check tools
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Syntax and Revit 2024-2026
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      IRONPYTHON_SHA256: fe01eb6037411036f7f600736f9557b2eb44874cf1979252a4541349846505d7
+      # First release of each Revit version, so nothing added by a later
+      # update is accepted by mistake.
+      REVIT_APIS: 2024.0.0 2025.0.2 2026.0.4
+      # IronPython 2.7.12 targets .NET Core 3.1. Run it on the installed .NET.
+      DOTNET_ROLL_FORWARD: Major
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download IronPython 2.7.12
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o ipy.zip https://github.com/IronLanguages/ironpython2/releases/download/ipy-2.7.12/IronPython.2.7.12.zip
+          echo "$IRONPYTHON_SHA256  ipy.zip" | sha256sum -c
+          unzip -qo ipy.zip -d ipy
+
+      - name: Download Revit API reference assemblies
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir -p api
+          for version in $REVIT_APIS; do
+            for package in revitapi revitapiui; do
+              id="nice3point.revit.api.$package"
+              curl -fsSL --retry 3 -o "$package.nupkg" "https://api.nuget.org/v3-flatcontainer/$id/$version/$id.$version.nupkg"
+              unzip -qoj "$package.nupkg" "ref/*.dll" -d "api/${version%%.*}"
+            done
+          done
+
+      - name: Check scripts
+        run: |
+          dotnet "$RUNNER_TEMP/ipy/netcoreapp3.1/ipy.dll" \
+            .github/scripts/check_tools.py . "$RUNNER_TEMP"/api/*

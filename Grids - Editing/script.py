@@ -707,8 +707,11 @@ def get_sheet_info(view, sheet_lookup):
         try:
             number = view.get_Parameter(
                 DB.BuiltInParameter.VIEWER_SHEET_NUMBER).AsString()
-            name = view.get_Parameter(
-                DB.BuiltInParameter.VIEWER_SHEET_NAME).AsString()
+            name = u""
+            # This parameter does not exist in the Revit 2024 API.
+            if hasattr(DB.BuiltInParameter, "VIEWER_SHEET_NAME"):
+                name = view.get_Parameter(
+                    DB.BuiltInParameter.VIEWER_SHEET_NAME).AsString()
             if number and number != "---":
                 return number, name or u""
         except Exception:
