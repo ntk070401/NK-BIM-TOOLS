@@ -7,11 +7,14 @@ from System.Windows.Forms import (
     Application, Form, DataGridView, DataGridViewTextBoxColumn,
     DataGridViewCellStyle, DataGridViewContentAlignment, DataGridViewTriState,
     DataGridViewColumnHeadersHeightSizeMode, DataGridViewSelectionMode,
-    Button, Label, Panel, Padding, DockStyle, DataGridViewAutoSizeColumnsMode,
+    DataGridViewAutoSizeRowsMode, Button, Label, FlowLayoutPanel, FlowDirection,
+    AutoSizeMode, Padding, DockStyle, DataGridViewAutoSizeColumnsMode,
     MessageBox, MessageBoxButtons, MessageBoxIcon, DialogResult,
-    FormStartPosition, FlatStyle, AnchorStyles, BorderStyle, AutoScaleMode
+    FormStartPosition, FlatStyle, BorderStyle, AutoScaleMode, Screen
 )
-from System.Drawing import Size, Point, Font, FontStyle, Color, ContentAlignment
+from System.Drawing import (
+    Size, SizeF, Point, Font, FontStyle, Color, ContentAlignment
+)
 
 import re
 from pyrevit import revit, DB, forms, script
@@ -72,6 +75,16 @@ def natural_sort_key(text):
     ]
 
 
+def find_hidden_conflicts(rows, hidden_sheets):
+    """Return (number, sheet name) for every number in the table that is
+    already used by a sheet that is not shown in the table."""
+    hidden_names = {s.SheetNumber: s.Name for s in hidden_sheets}
+    return [
+        (number, hidden_names[number])
+        for _, number, _ in rows if number in hidden_names
+    ]
+
+
 def collect_sheets():
     return list(
         DB.FilteredElementCollector(doc)
@@ -127,6 +140,10 @@ else:
 # sort by Sheet Number (natural sort: numeric-aware, not plain string sort)
 filtered_sheets.sort(key=lambda s: natural_sort_key(s.SheetNumber))
 
+# sheets left out by the filter: their numbers are still taken in the model
+shown_ids = set(id_key(s.Id) for s in filtered_sheets)
+hidden_sheets = [s for s in all_sheets if id_key(s.Id) not in shown_ids]
+
 
 # ---------------------------------------------------------------------------
 # Step 2: build the editable grid (WinForms)
@@ -142,16 +159,22 @@ class SheetEditForm(Form):
     COLOR_CANCEL_BTN = Color.FromArgb(149, 165, 166)  # gray
     COLOR_TITLE_BG = Color.FromArgb(45, 62, 80)
 
-    def __init__(self, sheets):
+    def __init__(self, sheets, hidden_sheets):
         Form.__init__(self)
         self.sheets = sheets
+        self.hidden_sheets = hidden_sheets
         self.result_rows = None  # filled on Apply
 
-        self.Text = "Edit Sheets"
+        # Sizes below are for 100% display scaling (96 DPI). WinForms scales
+        # them once, in ResumeLayout at the end of __init__. Without
+        # AutoScaleDimensions it would not scale them at all.
+        self.SuspendLayout()
         self.AutoScaleMode = AutoScaleMode.Dpi
-        self.Width = 2600
-        self.Height = 1800
-        self.MinimumSize = Size(700, 450)
+        self.AutoScaleDimensions = SizeF(96, 96)
+
+        self.Text = "Edit Sheets"
+        self.ClientSize = Size(1040, 700)
+        self.MinimumSize = Size(480, 300)
         self.StartPosition = FormStartPosition.CenterScreen
         self.Font = Font("Segoe UI", 9)
         self.BackColor = Color.White
@@ -159,17 +182,16 @@ class SheetEditForm(Form):
         # ---- Title bar (colored header strip with context info) ----
         title_panel = Label()
         title_panel.Dock = DockStyle.Top
-        title_panel.Height = 56
+        title_panel.Height = 36
         title_panel.BackColor = self.COLOR_TITLE_BG
         title_panel.ForeColor = Color.White
         title_panel.Font = Font("Segoe UI", 12, FontStyle.Bold)
         title_panel.Text = "  Edit Sheets"
         title_panel.TextAlign = ContentAlignment.MiddleLeft
-        self.Controls.Add(title_panel)
 
         subtitle = Label()
         subtitle.Dock = DockStyle.Top
-        subtitle.Height = 28
+        subtitle.Height = 24
         subtitle.BackColor = Color.FromArgb(236, 240, 241)
         subtitle.ForeColor = Color.FromArgb(80, 80, 80)
         subtitle.Font = Font("Segoe UI", 9, FontStyle.Italic)
@@ -178,6 +200,9 @@ class SheetEditForm(Form):
         )
         subtitle.TextAlign = ContentAlignment.MiddleLeft
         self.Controls.Add(subtitle)
+        # Docked last-added first, so the title goes in after the subtitle to
+        # end up above it.
+        self.Controls.Add(title_panel)
 
         # ---- Grid ----
         self.grid = DataGridView()
@@ -192,9 +217,9 @@ class SheetEditForm(Form):
         self.grid.GridColor = Color.FromArgb(224, 224, 224)
         self.grid.SelectionMode = DataGridViewSelectionMode.CellSelect
         self.grid.MultiSelect = False
-        self.grid.RowTemplate.Height = 34
-        self.grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing
-        self.grid.ColumnHeadersHeight = 38
+        # row and header heights follow the font, so they fit at any scaling
+        self.grid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells
+        self.grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize
         self.grid.EnableHeadersVisualStyles = False
 
         header_style = DataGridViewCellStyle()
@@ -203,7 +228,7 @@ class SheetEditForm(Form):
         header_style.Font = Font("Segoe UI", 10, FontStyle.Bold)
         header_style.Alignment = DataGridViewContentAlignment.MiddleLeft
         header_style.WrapMode = getattr(DataGridViewTriState, "False")
-        header_style.Padding = Padding(6, 0, 0, 0)
+        header_style.Padding = Padding(6, 4, 0, 4)
         self.grid.ColumnHeadersDefaultCellStyle = header_style
 
         default_style = DataGridViewCellStyle()
@@ -211,12 +236,8 @@ class SheetEditForm(Form):
         default_style.SelectionBackColor = self.COLOR_SELECTION
         default_style.SelectionForeColor = Color.White
         default_style.WrapMode = getattr(DataGridViewTriState, "False")
-        default_style.Padding = Padding(4, 2, 4, 2)
+        default_style.Padding = Padding(4, 3, 4, 3)
         self.grid.DefaultCellStyle = default_style
-
-        # row height must be set AFTER the font/padding are applied, and
-        # applied to existing rows too (not just the template for new rows)
-        self.grid.RowTemplate.Height = 34
 
         self.grid.AlternatingRowsDefaultCellStyle.BackColor = self.COLOR_ALT_ROW
 
@@ -241,31 +262,29 @@ class SheetEditForm(Form):
         self.grid.Columns.Add(col_name)
 
         for sh in sheets:
-            row_index = self.grid.Rows.Add(id_key(sh.Id), sh.SheetNumber, sh.Name)
-            self.grid.Rows[row_index].Height = 40
+            self.grid.Rows.Add(id_key(sh.Id), sh.SheetNumber, sh.Name)
 
         self.Controls.Add(self.grid)
         self.grid.BringToFront()
 
         # ---- Bottom button bar ----
-        button_panel = Panel()
+        # Filled from the right: Cancel first, then Apply to its left.
+        button_panel = FlowLayoutPanel()
         button_panel.Dock = DockStyle.Bottom
-        button_panel.Height = 56
+        button_panel.FlowDirection = FlowDirection.RightToLeft
+        button_panel.WrapContents = False
+        button_panel.AutoSize = True
+        button_panel.AutoSizeMode = AutoSizeMode.GrowAndShrink
+        button_panel.Padding = Padding(8, 8, 8, 8)
         button_panel.BackColor = Color.FromArgb(250, 250, 250)
         self.Controls.Add(button_panel)
 
-        # NOTE: button_panel has not been through layout yet at this point,
-        # so its .Width is unreliable. The panel is Dock=Bottom and will
-        # stretch to the form's client width, so we use self.ClientSize.Width
-        # (already known, since self.Width was set earlier) to place buttons.
-        panel_width = self.ClientSize.Width
-
         btn_cancel = Button()
         btn_cancel.Text = "Cancel"
-        btn_cancel.Width = 130
-        btn_cancel.Height = 34
-        btn_cancel.Anchor = AnchorStyles.Top | AnchorStyles.Right
-        btn_cancel.Location = Point(panel_width - 130, 11)
+        btn_cancel.AutoSize = True
+        btn_cancel.MinimumSize = Size(90, 28)
+        btn_cancel.Margin = Padding(8, 0, 0, 0)
+        btn_cancel.TabIndex = 1
         btn_cancel.FlatStyle = FlatStyle.Flat
         btn_cancel.FlatAppearance.BorderColor = self.COLOR_CANCEL_BTN
         btn_cancel.ForeColor = Color.FromArgb(80, 80, 80)
@@ -275,10 +294,10 @@ class SheetEditForm(Form):
 
         btn_apply = Button()
         btn_apply.Text = "Apply"
-        btn_apply.Width = 130
-        btn_apply.Height = 34
-        btn_apply.Anchor = AnchorStyles.Top | AnchorStyles.Right
-        btn_apply.Location = Point(panel_width - 250, 11)
+        btn_apply.AutoSize = True
+        btn_apply.MinimumSize = Size(90, 28)
+        btn_apply.Margin = Padding(0, 0, 0, 0)
+        btn_apply.TabIndex = 0
         btn_apply.FlatStyle = FlatStyle.Flat
         btn_apply.FlatAppearance.BorderSize = 0
         btn_apply.ForeColor = Color.White
@@ -286,8 +305,27 @@ class SheetEditForm(Form):
         btn_apply.Font = Font("Segoe UI", 9, FontStyle.Bold)
         btn_apply.Click += self.on_apply
 
-        button_panel.Controls.Add(btn_apply)
         button_panel.Controls.Add(btn_cancel)
+        button_panel.Controls.Add(btn_apply)
+
+        self.Load += self.on_load
+        self.ResumeLayout(False)
+        self.PerformLayout()
+
+    def on_load(self, sender, args):
+        """Shrink the scaled window if it does not fit the current screen."""
+        area = Screen.FromControl(self).WorkingArea
+        self.MinimumSize = Size(
+            min(self.MinimumSize.Width, area.Width),
+            min(self.MinimumSize.Height, area.Height)
+        )
+        self.Size = Size(
+            min(self.Width, area.Width), min(self.Height, area.Height)
+        )
+        self.Location = Point(
+            area.Left + (area.Width - self.Width) // 2,
+            area.Top + (area.Height - self.Height) // 2
+        )
 
     def on_apply(self, sender, args):
         rows = []
@@ -318,6 +356,23 @@ class SheetEditForm(Form):
             )
             return
 
+        # check against sheets that the filter left out of the table
+        conflicts = find_hidden_conflicts(rows, self.hidden_sheets)
+        if conflicts:
+            lines = ["{}  ({})".format(num, name) for num, name in conflicts[:10]]
+            if len(conflicts) > 10:
+                lines.append("... and {} more".format(len(conflicts) - 10))
+            MessageBox.Show(
+                "These Sheet Numbers are already used by sheets that are not "
+                "shown in the table:\n\n{}\n\nPlease use other numbers.".format(
+                    "\n".join(lines)
+                ),
+                "Validation Error",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning
+            )
+            return
+
         self.result_rows = rows
         self.DialogResult = DialogResult.OK
         self.Close()
@@ -327,7 +382,7 @@ class SheetEditForm(Form):
         self.Close()
 
 
-edit_form = SheetEditForm(filtered_sheets)
+edit_form = SheetEditForm(filtered_sheets, hidden_sheets)
 dialog_result = edit_form.ShowDialog()
 
 if dialog_result != DialogResult.OK or edit_form.result_rows is None:
