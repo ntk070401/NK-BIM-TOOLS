@@ -1896,9 +1896,11 @@ class BrowserWindow(forms.WPFWindow):
         try:
             if not os.path.isdir(REGION_THUMB_DIR):
                 os.makedirs(REGION_THUMB_DIR)
-            Process.Start(REGION_THUMB_DIR)
-        except Exception:
-            pass
+            # Revit 2025 and later (.NET 8) cannot start a folder path directly
+            Process.Start("explorer.exe", u'"{}"'.format(REGION_THUMB_DIR))
+        except Exception as ex:
+            forms.alert(u"Could not open the thumbnail folder:\n\n{}\n\n{}".format(
+                REGION_THUMB_DIR, ex))
 
     def fr_rebuild_click(self, sender, args):
         self.action = "rebuild_fr"
