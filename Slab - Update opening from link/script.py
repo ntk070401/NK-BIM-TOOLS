@@ -1424,7 +1424,8 @@ def show_result(n_upd, n_rem, n_add, view_name, note=None, ok=True, sym=None):
     w.n_upd.Text = str(n_upd)
     w.n_rem.Text = str(n_rem)
     w.n_add.Text = str(n_add)
-    w.subtitle.Text = "Clouds placed on '{}'".format(view_name)
+    w.subtitle.Text = ("Clouds placed on '{}'".format(view_name) if cloud_requests
+                       else "No boundary changes, so no clouds were needed")
     if sym:
         w.subtitle.Text += "\n" + sym
     if not ok:
@@ -1755,7 +1756,39 @@ if VERBOSE:
                      "{:.4f}".format(deviation(s, a) * 12.0)] for s, a in pairs[:60]],
         title="Paired loops (first 60)", columns=["STRC loop", "Max deviation (inch)"])
 
+_tmpl_cache = []
+
+
+def get_template():
+    if not _tmpl_cache:
+        t = find_template(strc)
+        if t is None and USE_ARCH_TEMPLATE:
+            t = find_template([e for e in arch if not e.is_floor])
+            if t is not None:
+                t.from_link = True
+        _tmpl_cache.append(t)
+    return _tmpl_cache[0]
+
+
+def lacks_symbolic(e, final):
+    """True when shaft e has no symbolic lines and its boundary (final) can take the X."""
+    return (bool(final) and all(rect_diagonals(lc) is not None for lc in final) and
+            _symbolic_count(e.el) == 0)
+
+
+# shafts that only need their X lines count as work too, as long as there is a shaft to copy from
+no_symbolic = []
+if SHAFT_INPLACE and ADD_MISSING_SYMBOLIC:
+    no_symbolic = [e for e in strc if lacks_symbolic(e, [l.curves for l in e.loops])]
+add_symbolic = bool(no_symbolic) and get_template() is not None
+
+
 def up_to_date_alert():
+    extra = ""
+    if no_symbolic and not add_symbolic:
+        extra = ("\n\n{} shaft(s) without symbolic lines were left as they are: no shaft with "
+                 "symbolic lines was found in STRC or in the ARCH link to copy.").format(
+                     len(no_symbolic))
     forms.alert("Already up to date - nothing to change.\n"
                 "All STRC loops match ARCH within 1/256\".\n\n"
                 "STRC: {} shaft-opening loops + {} floor-sketch hole loops ({} floors with holes)\n"
@@ -1763,12 +1796,12 @@ def up_to_date_alert():
                 "Paired: {} shaft loops, {} floor holes".format(
                     len(s_loops), len(f_loops), len(str_floors),
                     len(a_loops), sum(len(e.loops) for e in arch if e.is_floor),
-                    len(pairs), len(f_pairs)),
+                    len(pairs), len(f_pairs)) + extra,
                 title="STRC to ARCH", warn_icon=False, exitscript=True)
 
 
 if (not (changed or del_loops or new_loops or floor_adds or height_changes or f_changed or f_del)
-        and not SYMBOL_LINES):
+        and not SYMBOL_LINES and not add_symbolic):
     up_to_date_alert()
 
 # ---------------------------------------------------------------- apply everything detected (no dialog)
@@ -1776,7 +1809,7 @@ sel_changed = changed
 sel_del = del_loops if AUTO_REMOVE else []
 sel_new = new_loops
 if (not (sel_changed or sel_del or sel_new or floor_adds or height_changes or f_changed or f_del)
-        and not SYMBOL_LINES):
+        and not SYMBOL_LINES and not add_symbolic):
     forms.alert("Only loops without an ARCH counterpart were found and AUTO_REMOVE is off.",
                 exitscript=True)
 
@@ -1803,301 +1836,320 @@ def run_group(kind, ident, action, clouds):
         cloud_requests.append((pts, ident))
 
 
+def cancel_run():
+    """Undo everything this run changed. Returns False when Revit refuses."""
+    try:
+        if run_tg.GetStatus() == TransactionStatus.Started:
+            run_tg.RollBack()
+        return True
+    except Exception:
+        output.print_code(traceback.format_exc())
+        return False
+
+
+NOT_CANCELLED = ("The changes made so far could NOT be rolled back. Press Esc / red X to leave the "
+                 "edit mode, then use Undo or close the model without saving.")
+
 upd_map = dict((s, a) for s, a, dev in sel_changed)
 del_set = set(sel_del)
 
-# STRC floors cut by sketch loops: one SketchEditScope per floor, outside the main transaction
-f_repl = dict((f, a) for f, a, dev in f_changed)
-f_dset = set(f_del)
-ops = {}                                    # floor Id text -> [element, {loop: ARCH loop}, [dels], [adds]]
-for e in str_floors:
-    repl = dict((l, f_repl[l]) for l in e.loops if l in f_repl)
-    dels = [l for l in e.loops if l in f_dset]
-    if repl or dels:
-        ops[str(e.el.Id)] = [e.el, repl, dels, []]
-for fid, (fel, reps) in floor_adds.items():
-    ops.setdefault(fid, [fel, {}, [], []])[3].extend(reps)
-for fid, (fel, repl, dels, adds) in ops.items():
-    ident = "STRC floor {} ({} updated, {} removed, {} added)".format(
-        fel.Id, len(repl), len(dels), len(adds))
-    try:
-        edit_floor_sketch(fel, repl, dels, adds)
-    except Exception:
-        tb_ = traceback.format_exc()
-        failed.append(("FLOOR", ident, tb_))
-        if "Cleanup problem" in tb_:
-            break                                   # edit mode is stuck: do not start more scopes
-        continue
-    done.append(("FLOOR", ident))
-    for l, a in repl.items():
-        cloud_requests.append((list(l.pts) + list(a.pts), ident))
-    for l in dels:
-        cloud_requests.append((list(l.pts), ident))
-    for a in adds:
-        cloud_requests.append((list(a.pts), ident))
-
-# STRC shafts: edit the sketch in place (keeps ElementId, parameters and the symbolic X lines);
-# new shafts are copies of an STRC shaft that already has symbolic lines. Outside any transaction.
-inplace, created_ok, fallbacks = set(), set(), []
-n_inplace = n_template = no_template = 0
-_tmpl_cache = []
-
-
-def get_template():
-    if not _tmpl_cache:
-        t = find_template(strc)
-        if t is None and USE_ARCH_TEMPLATE:
-            t = find_template([e for e in arch if not e.is_floor])
-            if t is not None:
-                t.from_link = True
-        _tmpl_cache.append(t)
-    return _tmpl_cache[0]
-
-
-stuck = False
-groups = {}                                 # ARCH opening -> its new loops
-for l in sel_new:
-    groups.setdefault(l.parent, []).append(l)
-
-# A new ARCH boundary whose sibling boundaries (same ARCH shaft) already sit in ONE STRC shaft is
-# added to that STRC shaft, so the shaft keeps several boundaries like in ARCH.
-host_groups = {}                            # STRC shaft Info -> [(ARCH shaft, [new loops])]
-n_hosted = 0
-if SHAFT_INPLACE:
-    for parent in list(groups.keys()):
-        votes_h = {}
-        for s_, a_ in pairs:
-            if a_.parent is parent and not s_.parent.is_floor:
-                votes_h[s_.parent] = votes_h.get(s_.parent, 0) + 1
-        if votes_h:
-            host = max(votes_h.items(), key=lambda kv: kv[1])[0]
-            host_groups.setdefault(host, []).append((parent, groups.pop(parent)))
-
-
-def host_extra(e):
-    """Curves of the new boundaries that are added to STRC shaft e."""
-    return [l.curves for parent, ls in host_groups.get(e, []) for l in ls]
-
-
-if SHAFT_INPLACE:
-    for e in strc:
-        final, clouds, boundary = [], [], False
-        for l in e.loops:
-            if l in upd_map:
-                final.append(upd_map[l].curves)
-                clouds.append(list(l.pts) + list(upd_map[l].pts))
-                boundary = True
-            elif l in del_set:
-                clouds.append(list(l.pts))
-                boundary = True
-            else:
-                final.append(l.curves)
-        extra = host_extra(e)
-        if (not boundary and not extra) or not (final or extra):
-            continue
-        final_all = final + extra
-        ident = "STRC {} ({} of {} loops kept{})".format(
-            e.el.Id, len(final), len(e.loops), ", +{} added".format(len(extra)) if extra else "")
+# Every change below belongs to one transaction group, so a single Undo reverts the whole run.
+# Changes that failed on their own are already rolled back and reported; the rest is kept.
+sym_text, sym_total = None, 0
+fallbacks = []
+run_tg = TransactionGroup(doc, "Update openings from ARCH")
+run_tg.Start()
+try:
+    # STRC floors cut by sketch loops: one SketchEditScope per floor, outside the main transaction
+    f_repl = dict((f, a) for f, a, dev in f_changed)
+    f_dset = set(f_del)
+    ops = {}                                    # floor Id text -> [element, {loop: ARCH loop}, [dels], [adds]]
+    for e in str_floors:
+        repl = dict((l, f_repl[l]) for l in e.loops if l in f_repl)
+        dels = [l for l in e.loops if l in f_dset]
+        if repl or dels:
+            ops[str(e.el.Id)] = [e.el, repl, dels, []]
+    for fid, (fel, reps) in floor_adds.items():
+        ops.setdefault(fid, [fel, {}, [], []])[3].extend(reps)
+    for fid, (fel, repl, dels, adds) in ops.items():
+        ident = "STRC floor {} ({} updated, {} removed, {} added)".format(
+            fel.Id, len(repl), len(dels), len(adds))
         try:
-            edit_shaft_sketch(e.el, final_all)
+            edit_floor_sketch(fel, repl, dels, adds)
         except Exception:
             tb_ = traceback.format_exc()
-            fallbacks.append((ident, tb_))
+            failed.append(("FLOOR", ident, tb_))
             if "Cleanup problem" in tb_:
-                stuck = True                        # edit mode is stuck: do not start more scopes
-                break
+                break                                   # edit mode is stuck: do not start more scopes
             continue
-        inplace.add(e)
-        n_inplace += 1
-        done.append(("SKETCH", ident))
-        for pts in clouds:
-            cloud_requests.append((pts, ident))
-        for parent, ls in host_groups.get(e, []):
-            n_hosted += len(ls)
-            for l in ls:
-                cloud_requests.append((list(l.pts), ident))
-    # hosts that could not be edited in place: their new boundaries are created the usual way
-    for h, gl in host_groups.items():
-        if h not in inplace:
-            for parent, ls in gl:
-                groups[parent] = ls
-    if groups and not stuck:
-        template = get_template()
-        if template is None:
-            no_template = len(groups)
-        for parent, ls in list(groups.items()):
-            ident = "ARCH {} ({} loop(s))".format(parent.el.Id, len(ls))
-            makers = []
-            if template is not None:
-                makers.append(lambda p=parent, l_=ls: create_from_template(template, p, l_))
-            if len(ls) > 1:
-                makers.append(lambda p=parent, l_=ls: create_multi(p, l_))
-            made = False
-            for mk in makers:
-                try:
-                    mk()
-                    made = True
+        done.append(("FLOOR", ident))
+        for l, a in repl.items():
+            cloud_requests.append((list(l.pts) + list(a.pts), ident))
+        for l in dels:
+            cloud_requests.append((list(l.pts), ident))
+        for a in adds:
+            cloud_requests.append((list(a.pts), ident))
+
+    # STRC shafts: edit the sketch in place (keeps ElementId, parameters and the symbolic X lines);
+    # new shafts are copies of an STRC shaft that already has symbolic lines. Outside any transaction.
+    inplace, created_ok = set(), set()
+    n_inplace = n_template = no_template = 0
+
+    stuck = False
+    groups = {}                                 # ARCH opening -> its new loops
+    for l in sel_new:
+        groups.setdefault(l.parent, []).append(l)
+
+    # A new ARCH boundary whose sibling boundaries (same ARCH shaft) already sit in ONE STRC shaft is
+    # added to that STRC shaft, so the shaft keeps several boundaries like in ARCH.
+    host_groups = {}                            # STRC shaft Info -> [(ARCH shaft, [new loops])]
+    n_hosted = 0
+    if SHAFT_INPLACE:
+        for parent in list(groups.keys()):
+            votes_h = {}
+            for s_, a_ in pairs:
+                if a_.parent is parent and not s_.parent.is_floor:
+                    votes_h[s_.parent] = votes_h.get(s_.parent, 0) + 1
+            if votes_h:
+                host = max(votes_h.items(), key=lambda kv: kv[1])[0]
+                host_groups.setdefault(host, []).append((parent, groups.pop(parent)))
+
+    def host_extra(e):
+        """Curves of the new boundaries that are added to STRC shaft e."""
+        return [l.curves for parent, ls in host_groups.get(e, []) for l in ls]
+
+    if SHAFT_INPLACE:
+        for e in strc:
+            final, clouds, boundary = [], [], False
+            for l in e.loops:
+                if l in upd_map:
+                    final.append(upd_map[l].curves)
+                    clouds.append(list(l.pts) + list(upd_map[l].pts))
+                    boundary = True
+                elif l in del_set:
+                    clouds.append(list(l.pts))
+                    boundary = True
+                else:
+                    final.append(l.curves)
+            extra = host_extra(e)
+            if (not boundary and not extra) or not (final or extra):
+                continue
+            final_all = final + extra
+            ident = "STRC {} ({} of {} loops kept{})".format(
+                e.el.Id, len(final), len(e.loops), ", +{} added".format(len(extra)) if extra else "")
+            try:
+                edit_shaft_sketch(e.el, final_all)
+            except Exception:
+                tb_ = traceback.format_exc()
+                fallbacks.append((ident, tb_))
+                if "Cleanup problem" in tb_:
+                    stuck = True                        # edit mode is stuck: do not start more scopes
                     break
-                except Exception:
-                    tb_ = traceback.format_exc()
-                    fallbacks.append((ident, tb_))
-                    if "Cleanup problem" in tb_:
-                        stuck = True
-                        break
-            if made:
-                created_ok.add(parent)
-                n_template += 1
-                done.append(("CREATE", ident))
+                continue
+            inplace.add(e)
+            n_inplace += 1
+            done.append(("SKETCH", ident))
+            for pts in clouds:
+                cloud_requests.append((pts, ident))
+            for parent, ls in host_groups.get(e, []):
+                n_hosted += len(ls)
                 for l in ls:
                     cloud_requests.append((list(l.pts), ident))
-            if stuck:
-                break
-
-# shafts without symbolic lines: replaced by a copy of a shaft that has them (new ElementId)
-replaced, n_symbol_added, no_template_fix = set(), 0, 0
-if SHAFT_INPLACE and ADD_MISSING_SYMBOLIC and not stuck:
-    todo = []
-    for e in strc:
-        final = [upd_map[l].curves if l in upd_map else l.curves for l in e.loops if l not in del_set]
-        if e in inplace:
-            final = final + host_extra(e)
-        if not final or any(rect_diagonals(lc) is None for lc in final):
-            continue                                # removed, or a round / polygon loop
-        if _symbolic_count(e.el) > 0:
-            continue
-        todo.append((e, final))
-    if todo:
-        template = get_template()
-        if template is None:
-            no_template_fix = len(todo)
-        else:
-            for e, final in todo:
-                if e is template:
-                    continue
-                hc = height_changes.get(e)
-                heights = (hc.z0, hc.z1) if hc is not None else None
-                ident = "STRC {} (add symbolic lines)".format(e.el.Id)
-                try:
-                    replace_with_template(e, template, final, heights)
-                except Exception:
-                    tb_ = traceback.format_exc()
-                    failed.append(("SYMBOL", ident, tb_))
-                    if "Cleanup problem" in tb_:
+        # hosts that could not be edited in place: their new boundaries are created the usual way
+        for h, gl in host_groups.items():
+            if h not in inplace:
+                for parent, ls in gl:
+                    groups[parent] = ls
+        if groups and not stuck:
+            template = get_template()
+            if template is None:
+                no_template = len(groups)
+            for parent, ls in list(groups.items()):
+                ident = "ARCH {} ({} loop(s))".format(parent.el.Id, len(ls))
+                makers = []
+                if template is not None:
+                    makers.append(lambda p=parent, l_=ls: create_from_template(template, p, l_))
+                if len(ls) > 1:
+                    makers.append(lambda p=parent, l_=ls: create_multi(p, l_))
+                made = False
+                for mk in makers:
+                    try:
+                        mk()
+                        made = True
                         break
-                    continue
-                replaced.add(e)
-                n_symbol_added += 1
-                done.append(("SYMBOL", ident))
+                    except Exception:
+                        tb_ = traceback.format_exc()
+                        fallbacks.append((ident, tb_))
+                        if "Cleanup problem" in tb_:
+                            stuck = True
+                            break
+                if made:
+                    created_ok.add(parent)
+                    n_template += 1
+                    done.append(("CREATE", ident))
+                    for l in ls:
+                        cloud_requests.append((list(l.pts), ident))
+                if stuck:
+                    break
 
-try:
-    _t = Transaction(doc, "Check document is editable")
-    _t.Start()
-    _t.RollBack()
-except Exception:
-    output.print_md("### Sketch editing left Revit in edit mode - details:")
-    for kind, ident, tb in failed:
-        output.print_md("**{}** - {}".format(kind, ident))
-        output.print_code(tb)
-    causes = []
-    for kind, ident, tb in failed:
-        lines = [x for x in tb.strip().splitlines() if x.strip()]
-        causes.append("{}: {}".format(ident, lines[-1] if lines else "?"))
-    forms.alert("Editing a sketch failed and Revit is still in sketch edit mode.\n"
-                "Press Esc / red X to leave it.\n\nCause:\n" +
-                ("\n".join(causes[:3]) if causes else "(none recorded - see output window)"),
-                title="STRC to ARCH", exitscript=True)
-
-n_height_only = 0
-with revit.Transaction("Sync STRC shaft openings to ARCH"):
-    # STRC openings: boundary loops updated/removed and/or Base/Top constraint changed
-    for e in strc:
-        if e in replaced:
-            continue
-        final, clouds, boundary = [], [], False
-        for l in e.loops:
-            if l in upd_map:
-                final.append(upd_map[l].curves)
-                clouds.append(list(l.pts) + list(upd_map[l].pts))
-                boundary = True
-            elif l in del_set:
-                clouds.append(list(l.pts))
-                boundary = True
+    # shafts without symbolic lines: replaced by a copy of a shaft that has them (new ElementId)
+    replaced, n_symbol_added, no_template_fix = set(), 0, 0
+    if SHAFT_INPLACE and ADD_MISSING_SYMBOLIC and not stuck:
+        todo = []
+        for e in strc:
+            final = [upd_map[l].curves if l in upd_map else l.curves for l in e.loops if l not in del_set]
+            if e in inplace:
+                final = final + host_extra(e)
+            if lacks_symbolic(e, final):
+                todo.append((e, final))
+        if todo:
+            template = get_template()
+            if template is None:
+                no_template_fix = len(todo)
             else:
-                final.append(l.curves)
-        hc = height_changes.get(e)
-        heights = (hc.z0, hc.z1) if hc is not None else None
-        if not boundary and heights is None:
-            continue
-        ident = "STRC {} ({} of {} loops kept)".format(e.el.Id, len(final), len(e.loops))
-        if e in inplace:
-            if heights is not None:
+                for e, final in todo:
+                    if e is template:
+                        continue
+                    hc = height_changes.get(e)
+                    heights = (hc.z0, hc.z1) if hc is not None else None
+                    ident = "STRC {} (add symbolic lines)".format(e.el.Id)
+                    try:
+                        replace_with_template(e, template, final, heights)
+                    except Exception:
+                        tb_ = traceback.format_exc()
+                        failed.append(("SYMBOL", ident, tb_))
+                        if "Cleanup problem" in tb_:
+                            break
+                        continue
+                    replaced.add(e)
+                    n_symbol_added += 1
+                    done.append(("SYMBOL", ident))
+
+    try:
+        _t = Transaction(doc, "Check document is editable")
+        _t.Start()
+        _t.RollBack()
+    except Exception:
+        output.print_md("### Sketch editing left Revit in edit mode - details:")
+        for kind, ident, tb in failed:
+            output.print_md("**{}** - {}".format(kind, ident))
+            output.print_code(tb)
+        causes = []
+        for kind, ident, tb in failed:
+            lines = [x for x in tb.strip().splitlines() if x.strip()]
+            causes.append("{}: {}".format(ident, lines[-1] if lines else "?"))
+        forms.alert("Editing a sketch failed and Revit was left in sketch edit mode.\n" +
+                    ("The whole run was rolled back: nothing was changed." if cancel_run()
+                     else NOT_CANCELLED) + "\n\nCause:\n" +
+                    ("\n".join(causes[:3]) if causes else "(none recorded - see output window)"),
+                    title="STRC to ARCH", exitscript=True)
+
+    n_height_only = 0
+    with revit.Transaction("Sync STRC shaft openings to ARCH"):
+        # STRC openings: boundary loops updated/removed and/or Base/Top constraint changed
+        for e in strc:
+            if e in replaced:
+                continue
+            final, clouds, boundary = [], [], False
+            for l in e.loops:
+                if l in upd_map:
+                    final.append(upd_map[l].curves)
+                    clouds.append(list(l.pts) + list(upd_map[l].pts))
+                    boundary = True
+                elif l in del_set:
+                    clouds.append(list(l.pts))
+                    boundary = True
+                else:
+                    final.append(l.curves)
+            hc = height_changes.get(e)
+            heights = (hc.z0, hc.z1) if hc is not None else None
+            if not boundary and heights is None:
+                continue
+            ident = "STRC {} ({} of {} loops kept)".format(e.el.Id, len(final), len(e.loops))
+            if e in inplace:
+                if heights is not None:
+                    run_group("HEIGHT", ident,
+                              lambda e=e, heights=heights: apply_heights(e.el, heights[0], heights[1]),
+                              [])
+                continue
+            if boundary and not final:
+                run_group("DELETE", ident, lambda e=e: doc.Delete(e.el.Id), clouds)
+            elif boundary:
+                run_group("REBUILD", ident,
+                          lambda e=e, final=final, heights=heights: rebuild_opening(e, final, heights),
+                          clouds)
+            else:
+                n_height_only += 1
                 run_group("HEIGHT", ident,
                           lambda e=e, heights=heights: apply_heights(e.el, heights[0], heights[1]),
-                          [])
-            continue
-        if boundary and not final:
-            run_group("DELETE", ident, lambda e=e: doc.Delete(e.el.Id), clouds)
-        elif boundary:
-            run_group("REBUILD", ident,
-                      lambda e=e, final=final, heights=heights: rebuild_opening(e, final, heights),
-                      clouds)
-        else:
-            n_height_only += 1
-            run_group("HEIGHT", ident,
-                      lambda e=e, heights=heights: apply_heights(e.el, heights[0], heights[1]),
-                      [list(l.pts) for l in e.loops])
+                          [list(l.pts) for l in e.loops])
 
-    # new ARCH loops not made from a template: one plain new opening per ARCH opening
-    for parent, ls in groups.items():
-        if parent in created_ok:
-            continue
-        run_group("CREATE", "ARCH {} ({} loop(s))".format(parent.el.Id, len(ls)),
-                  lambda parent=parent, ls=ls: create_opening(parent, ls),
-                  [list(l.pts) for l in ls])
+        # new ARCH loops not made from a template: one plain new opening per ARCH opening
+        for parent, ls in groups.items():
+            if parent in created_ok:
+                continue
+            run_group("CREATE", "ARCH {} ({} loop(s))".format(parent.el.Id, len(ls)),
+                      lambda parent=parent, ls=ls: create_opening(parent, ls),
+                      [list(l.pts) for l in ls])
 
-    # clouds: changes close to each other share one cloud, so clouds never overlap
-    margin = cloud_margin(cloud_view)
-    rects = [uv_rect(cloud_view, pts) + [[ident]] for pts, ident in cloud_requests]
-    for rc in merge_rects(rects, 2.0 * margin):
-        st2 = SubTransaction(doc)
-        st2.Start()
+        # clouds: changes close to each other share one cloud, so clouds never overlap
+        margin = cloud_margin(cloud_view)
+        rects = [uv_rect(cloud_view, pts) + [[ident]] for pts, ident in cloud_requests]
+        for rc in merge_rects(rects, 2.0 * margin):
+            st2 = SubTransaction(doc)
+            st2.Start()
+            try:
+                make_cloud(cloud_view, rev, rc[0] - margin, rc[1] + margin,
+                           rc[2] - margin, rc[3] + margin)
+                st2.Commit()
+            except Exception:
+                st2.RollBack()
+                cloud_failed.append(("CLOUD", ", ".join(rc[4][:3]), traceback.format_exc()))
+
+    # ---------------------------------------------------------------- symbol lines (corner to corner)
+    if SYMBOL_LINES:
+        targets, moves, removes = [], [], []
+        for e in list(strc) + list(str_floors):
+            for l in e.loops:
+                a = upd_map.get(l) or f_repl.get(l)
+                if a is not None:
+                    moves.append((l, a))
+                    targets.append((a, l))
+                elif l in del_set or l in f_dset:
+                    removes.append(l)
+                else:
+                    targets.append((l, l))
+        targets.extend((l, l) for l in sel_new)
+        for fid, (fel, reps) in floor_adds.items():
+            targets.extend((a, a) for a in reps)
+        res = None
         try:
-            make_cloud(cloud_view, rev, rc[0] - margin, rc[1] + margin,
-                       rc[2] - margin, rc[3] + margin)
-            st2.Commit()
+            with revit.Transaction("Update opening symbol lines"):
+                res = sync_symbols(cloud_view, targets, moves, removes)
         except Exception:
-            st2.RollBack()
-            cloud_failed.append(("CLOUD", ", ".join(rc[4][:3]), traceback.format_exc()))
+            failed.append(("SYMBOL", "sync", traceback.format_exc()))
+        if res is None:
+            if not failed:
+                sym_text = "Symbol lines skipped: '{}' is not a plan view.".format(cloud_view.Name)
+        else:
+            sym_total = sum(res)
+            sym_text = "Symbol lines: {} added, {} moved, {} removed".format(*res)
 
-# ---------------------------------------------------------------- symbol lines (corner to corner)
-sym_text, sym_total = None, 0
-if SYMBOL_LINES:
-    targets, moves, removes = [], [], []
-    for e in list(strc) + list(str_floors):
-        for l in e.loops:
-            a = upd_map.get(l) or f_repl.get(l)
-            if a is not None:
-                moves.append((l, a))
-                targets.append((a, l))
-            elif l in del_set or l in f_dset:
-                removes.append(l)
-            else:
-                targets.append((l, l))
-    targets.extend((l, l) for l in sel_new)
-    for fid, (fel, reps) in floor_adds.items():
-        targets.extend((a, a) for a in reps)
-    res = None
-    try:
-        with revit.Transaction("Update opening symbol lines"):
-            res = sync_symbols(cloud_view, targets, moves, removes)
-    except Exception:
-        failed.append(("SYMBOL", "sync", traceback.format_exc()))
-    if res is None:
-        if not failed:
-            sym_text = "Symbol lines skipped: '{}' is not a plan view.".format(cloud_view.Name)
+    if done or sym_total:
+        run_tg.Assimilate()
     else:
-        sym_total = sum(res)
-        sym_text = "Symbol lines: {} added, {} moved, {} removed".format(*res)
+        run_tg.RollBack()
+except Exception:
+    err = traceback.format_exc()
+    cancelled = cancel_run()
+    output.print_md("### The run stopped on an unexpected error:")
+    output.print_code(err)
+    for ident, tb in [(i, tb) for k, i, tb in failed] + fallbacks:
+        output.print_md("**{}**".format(ident))
+        output.print_code(tb)
+    forms.alert("The run stopped on an unexpected error. Details are in the output window.\n\n" +
+                ("Nothing was changed." if cancelled else NOT_CANCELLED),
+                title="STRC to ARCH", exitscript=True)
 
 if not (done or failed or cloud_failed or cloud_requests or sym_total):
     up_to_date_alert()

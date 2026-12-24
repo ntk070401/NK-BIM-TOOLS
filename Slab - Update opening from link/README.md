@@ -14,4 +14,6 @@ Notes:
   exist in the ARCH link are removed (`AUTO_REMOVE`).
 - Set `DEBUG = True` in `script.py` to list the shaft changes without changing
   the model. Other settings are in the same options section.
-- One run can create several Undo steps.
+- Shafts without symbolic X lines are replaced by a copy of one that has them,
+  so their ElementId changes.
+- A single Undo reverts the whole run.
