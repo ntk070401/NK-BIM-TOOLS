@@ -778,8 +778,8 @@ class TableSetupForm(Form):
         self.StartPosition = FormStartPosition.CenterScreen
         self.FormBorderStyle = FormBorderStyle.Sizable
         self.AutoSize = False
-        self.ClientSize = Size(560, 220)
-        self.MinimumSize = Size(480, 200)
+        self.ClientSize = Size(560, 140)
+        self.MinimumSize = Size(480, 180)
         self.MaximizeBox = False
         self.MinimizeBox = False
         self.ShowInTaskbar = False
@@ -818,25 +818,23 @@ class TableSetupForm(Form):
         self._add_labeled_row('Text Note Type:', text_type_combo)
         self.cb_text_type = text_type_combo
 
-        # Buttons occupy a final row and stay aligned to the right.
+        # The buttons stay at the bottom right of the window.
         button_panel = FlowLayoutPanel()
         button_panel.AutoSize = True
         button_panel.AutoSizeMode = AutoSizeMode.GrowAndShrink
-        button_panel.Dock = DockStyle.Fill
+        button_panel.Dock = DockStyle.Bottom
         button_panel.FlowDirection = FlowDirection.RightToLeft
         button_panel.WrapContents = False
-        button_panel.Margin = Padding(0, 10, 0, 0)
+        button_panel.Padding = Padding(0, 10, 0, 0)
 
         btn_cancel = WinButton(Text='Cancel')
         btn_cancel.AutoSize = True
-        btn_cancel.AutoSizeMode = AutoSizeMode.GrowAndShrink
         btn_cancel.MinimumSize = Size(80, 28)
         btn_cancel.DialogResult = DialogResult.Cancel
         btn_cancel.Margin = Padding(6, 0, 0, 0)
 
         btn_ok = WinButton(Text='OK')
         btn_ok.AutoSize = True
-        btn_ok.AutoSizeMode = AutoSizeMode.GrowAndShrink
         btn_ok.MinimumSize = Size(80, 28)
         btn_ok.DialogResult = DialogResult.OK
         btn_ok.Margin = Padding(6, 0, 0, 0)
@@ -844,11 +842,10 @@ class TableSetupForm(Form):
         button_panel.Controls.Add(btn_cancel)
         button_panel.Controls.Add(btn_ok)
 
-        row = layout.RowCount
+        # an empty last row takes the space that is left over
         layout.RowCount += 1
-        layout.RowStyles.Add(RowStyle(SizeType.AutoSize))
-        layout.Controls.Add(button_panel, 0, row)
-        layout.SetColumnSpan(button_panel, 2)
+        layout.RowStyles.Add(RowStyle(SizeType.Percent, 100.0))
+        self.Controls.Add(button_panel)
 
         self.AcceptButton = btn_ok
         self.CancelButton = btn_cancel
