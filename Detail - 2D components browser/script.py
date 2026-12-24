@@ -213,14 +213,18 @@ def png_to_image(png):
 
 # ---------------------------------------------------------------------------
 # Thumbnails
-# The window opens first. Thumbnails are then loaded only for the cards on the
-# screen, a few at a time, from the first source that works:
+# The first run in a project makes all thumbnails before the window opens. They are
+# kept on disk, so that later runs open at once and only read the images of the
+# cards on the screen. After Cancel, the window makes the missing ones for the cards
+# on the screen. Each thumbnail comes from the first source that works:
 #   1. the disk cache of this project
 #   2. the preview image that Revit already has (Detail Items)
 #   3. a rendering in a temporary project, which is never saved
 #   4. the slow way, one by one: the family file, or for a Filled Region a
 #      temporary view in this project that is rolled back
 # ---------------------------------------------------------------------------
+FAILED = ".failed"   # added to the path of a thumbnail that could not be made
+GROUP_SIZE = 12      # cards rendered together
 THUMBS = {}      # cache path -> (image or None, reason when there is no image)
 STATS = {"cache": 0, "revit": 0, "render": 0, "render_time": 0.0,
          "slow": 0, "slow_time": 0.0, "collect_time": 0.0}
@@ -504,6 +508,9 @@ def load_quick(card):
         if img is not None:
             THUMBS[path] = (img, u"")
             STATS["cache"] += 1
+        elif os.path.exists(path + FAILED):
+            with open(path + FAILED, "rb") as f:
+                THUMBS[path] = (None, f.read().decode("utf-8"))
         elif USE_REVIT_PREVIEW and isinstance(card, FamItem):
             png = revit_preview(card.source())
             if png:
@@ -514,23 +521,34 @@ def load_quick(card):
 
 
 def save_thumb(card, png, reason=u""):
-    """Finish a card. The image is cached on disk, a failure only until the tool ends."""
+    """Finish a card and keep the image, or the reason why there is none, on disk."""
     img = png_to_image(png)
     if img is not None and is_blank(img):
         img, reason = None, u"The image is empty"
-    path = card.path()
     if img is None:
         reason = reason or u"The image could not be read"
     else:
         reason = u""
-        try:
-            remove_files(os.path.dirname(path), card.cache_prefix())
-            with open(path, "wb") as f:
-                f.write(png)
-        except (IOError, OSError):
-            pass                             # only the cache: the image is still shown
+    path = card.path()
+    try:
+        remove_files(os.path.dirname(path), card.cache_prefix())
+        with open(path + FAILED if img is None else path, "wb") as f:
+            f.write(reason.encode("utf-8") if img is None else png)
+    except (IOError, OSError):
+        pass                                 # only the cache: the image is still shown
     THUMBS[path] = (img, reason)
     card.finish(img, reason)
+
+
+def render_group(cards):
+    """(PNG bytes or None, reason) for each card. One bad type must not spoil its group."""
+    try:
+        return RENDERER.render([c.source() for c in cards])
+    except Exception as ex:
+        if len(cards) == 1:
+            return [(None, u"{}".format(ex))]
+        half = len(cards) // 2
+        return render_group(cards[:half]) + render_group(cards[half:])
 
 
 def load_rendered(cards):
@@ -538,7 +556,7 @@ def load_rendered(cards):
     started = time.time()
     try:
         RENDERER.open()
-        results = RENDERER.render([c.source() for c in cards])
+        results = render_group(cards)
     except Exception as ex:
         RENDERER.problem = u"{}".format(ex) or u"unknown error"
         results = [(None, RENDERER.problem)] * len(cards)
@@ -547,6 +565,8 @@ def load_rendered(cards):
         if png:
             save_thumb(card, png, reason)
             STATS["render"] += 1
+    if len(cards) > 1 and not STATS["render"]:
+        RENDERER.problem = results[0][1]     # not even one worked: do not try the others
     STATS["render_time"] += time.time() - started
 
 
@@ -555,6 +575,31 @@ def load_slow(card):
     save_thumb(card, *card.slow_png())
     STATS["slow"] += 1
     STATS["slow_time"] += time.time() - started
+
+
+def preload(cards):
+    """Make all thumbnails that are not on disk yet. Does nothing after the first run."""
+    missing = [c for c in cards
+               if not os.path.exists(c.path()) and not os.path.exists(c.path() + FAILED)]
+    if not missing:
+        return
+    with forms.ProgressBar(title="Making thumbnails, first run only... ({value} of {max_value})",
+                           cancellable=True) as pb:
+        while missing and not pb.cancelled:
+            pb.update_progress(len(cards) - len(missing), len(cards))
+            group = missing[:GROUP_SIZE]
+            for card in group:
+                card.tried = True
+                load_quick(card)
+            group = [c for c in group if not c.done]
+            if group and not RENDERER.problem:
+                load_rendered(group)
+            for card in group:
+                if not card.done and not pb.cancelled:
+                    pb.update_progress(len(cards) - len([c for c in missing if not c.done]),
+                                       len(cards))
+                    load_slow(card)
+            missing = [c for c in missing if not c.done]
 
 
 class Card(object):
@@ -1363,7 +1408,7 @@ class BrowserWindow(forms.WPFWindow):
         self.fr_selected_tvi = None
         self.state = state              # remembers group/search/selection between reopenings
         self.result = None              # chosen FamilySymbol
-        self.action = None              # None | "refresh" | "draw_fr"
+        self.action = None              # None | "refresh" | "rebuild" | "rebuild_fr" | "draw_fr"
         self.mode = "folder"            # folder | recent | fav
         self.group = state.get("group")
         self.selected_tvi = None
@@ -1430,7 +1475,7 @@ class BrowserWindow(forms.WPFWindow):
             load_rendered(to_render)
             if was_open:                     # do not count the time to create the project
                 seconds = max(time.time() - started, 0.01) / len(to_render)
-                self.batch = int(min(max(1.0 / seconds, 1), 12))
+                self.batch = int(min(max(1.0 / seconds, 1), GROUP_SIZE))
         else:
             load_slow(waiting[0][0])
         for item, container in waiting:
@@ -1477,16 +1522,6 @@ class BrowserWindow(forms.WPFWindow):
             if RENDERER.problem:
                 lines.append(u"Temporary project not available: " + RENDERER.problem)
             label.ToolTip = u"\n".join(lines)
-
-    def rebuild(self, folder, items):
-        """Forget the thumbnails of one tab. They are loaded again when they are visible."""
-        remove_files(folder)
-        THUMBS.clear()
-        for item in items:
-            item.reset()
-        self.refresh()
-        self.fr_refresh()
-        self.queue_load()
 
     # ---- tree ------------------------------------------------------------
     def build_tree(self):
@@ -1670,13 +1705,14 @@ class BrowserWindow(forms.WPFWindow):
         if self.mode == "fav":
             self.refresh()
 
-    # Refresh closes the window; the main loop reads the project again and reopens it.
+    # Refresh and Rebuild close the window; the main loop does the work and reopens it.
     def refresh_click(self, sender, args):
         self.action = "refresh"
         self.Close()
 
     def rebuild_click(self, sender, args):
-        self.rebuild(THUMB_DIR, self.items)
+        self.action = "rebuild"
+        self.Close()
 
     def _accept(self):
         fam = self.lb_items.SelectedItem
@@ -1865,7 +1901,8 @@ class BrowserWindow(forms.WPFWindow):
             pass
 
     def fr_rebuild_click(self, sender, args):
-        self.rebuild(REGION_THUMB_DIR, self.fr_items)
+        self.action = "rebuild_fr"
+        self.Close()
 
     def _fr_accept(self):
         it = self.fr_list.SelectedItem
@@ -1922,18 +1959,24 @@ for folder in (THUMB_DIR, REGION_THUMB_DIR):
     if not os.path.isdir(folder):
         os.makedirs(folder)
 
+complete = False                 # True after preload, also when it was cancelled
 try:
     while True:
         started = time.time()
-        infos = collect_families()
-        rinfos = collect_regions()
-        win = BrowserWindow(settings, [FamItem(i) for i in infos], state,
-                            [RegionItem(i) for i in rinfos])
+        fam_items = [FamItem(i) for i in collect_families()]
+        region_items = [RegionItem(i) for i in collect_regions()]
         STATS["collect_time"] = time.time() - started
+        if not complete:
+            preload(fam_items + region_items)
+            complete = True
+        win = BrowserWindow(settings, fam_items, state, region_items)
         win.ShowDialog()
 
-        if win.action == "refresh":
+        if win.action in ("refresh", "rebuild", "rebuild_fr"):
+            if win.action != "refresh":
+                remove_files(THUMB_DIR if win.action == "rebuild" else REGION_THUMB_DIR)
             THUMBS.clear()
+            complete = False
             continue
         if win.action == "draw_fr":
             RENDERER.close()
