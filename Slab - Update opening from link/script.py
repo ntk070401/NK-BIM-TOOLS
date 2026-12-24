@@ -1042,11 +1042,11 @@ def view_z_range(view):
         except Exception:
             pass
         if lvl is None:
-            if plane == PlanViewPlane.ViewDepth:
+            if plane == PlanViewPlane.ViewDepthPlane:
                 return -1.0e6
             lvl = view.GenLevel
         return (lvl.Elevation if lvl is not None else 0.0) + vr.GetOffset(plane)
-    return z(PlanViewPlane.ViewDepth), z(PlanViewPlane.CutPlane)
+    return z(PlanViewPlane.ViewDepthPlane), z(PlanViewPlane.CutPlane)
 
 
 def comments_param(el):
