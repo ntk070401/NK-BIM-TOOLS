@@ -12,6 +12,8 @@ Notes:
 - The first run opens each family in the background to build its thumbnail, so
   it can take a while. Later runs use the saved thumbnails.
 - Click **Rebuild Thumbnails** after editing a family.
-- Drawing a filled region adds a tiny temporary region to the active view. It is
-  marked `__2DFB_TEMP__` in Comments and removed afterwards, or on the next run.
-- Favorites and thumbnails are stored in `%APPDATA%\DetailFamilyBrowser`.
+- If Revit cannot start the sketch for a type directly, a tiny temporary region
+  marked `__2DFB_TEMP__` in Comments is added to the active view and removed after
+  the sketch. This adds two Undo steps.
+- Favorites and thumbnails are stored in `%APPDATA%\DetailFamilyBrowser`, with
+  separate thumbnails for each project.

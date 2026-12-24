@@ -53,8 +53,10 @@ ALL_TAG = "__all__"
 APP_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")),
                        "DetailFamilyBrowser")
 SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
-THUMB_DIR = os.path.join(APP_DIR, "thumbs")
-REGION_THUMB_DIR = os.path.join(APP_DIR, "region_thumbs")   # readable PNGs, one per type
+# One folder per project: another project may use the same names for other content
+PROJECT_ID = doc.CreationGUID.ToString()
+THUMB_DIR = os.path.join(APP_DIR, "thumbs", PROJECT_ID)
+REGION_THUMB_DIR = os.path.join(APP_DIR, "region_thumbs", PROJECT_ID)   # readable PNGs, one per type
 
 # Filled Region preview rendering (a temporary drafting view, rolled back afterwards)
 PREVIEW_SCALE = 10        # drafting view scale 1:10
@@ -569,7 +571,6 @@ def ensure_region_thumbs(infos, rebuild=False):
 
 
 TEMP_MARK = "__2DFB_TEMP__"
-_PENDING = {"id": None, "uidoc": None, "tries": 0}
 
 
 def delete_temp_regions(d):
@@ -591,34 +592,53 @@ def delete_temp_regions(d):
         t.RollBack()
 
 
-def _on_idling(sender, args):
-    """Runs when Revit is idle again, i.e. after the sketch was finished or cancelled."""
-    tid = _PENDING["id"]
-    if tid is None:
-        sender.Idling -= _IDLING_HANDLER
-        return
-    try:
-        _PENDING["tries"] += 1
-        ud = _PENDING["uidoc"]
-        if any(i == tid for i in ud.Selection.GetElementIds()) and _PENDING["tries"] < 5000:
-            return                       # Create Similar has not started yet
-        delete_temp_regions(ud.Document)
-        _PENDING["id"] = None
-        sender.Idling -= _IDLING_HANDLER
-    except Exception:
-        pass                             # try again on the next idle
+def delete_after_sketch(uiapp, ud, temp_id):
+    """Delete the temporary region once Revit is idle again after the sketch.
 
+    pyRevit clears the script's global names when the script ends, which is
+    before the sketch starts. The handler must therefore use only local names.
+    """
+    new_transaction = Transaction
+    max_tries = 5000
+    status = {"tries": 0}
 
-_IDLING_HANDLER = EventHandler[IdlingEventArgs](_on_idling)
+    def on_idling(sender, args):
+        status["tries"] += 1
+        gave_up = status["tries"] >= max_tries
+        try:
+            if not gave_up and any(i == temp_id for i in ud.Selection.GetElementIds()):
+                return                       # Create Similar has not started yet
+            d = ud.Document
+            if d.GetElement(temp_id) is not None:
+                t = new_transaction(d, "Remove temporary filled region")
+                t.Start()
+                try:
+                    d.Delete(temp_id)
+                    t.Commit()
+                except Exception:
+                    t.RollBack()
+                    raise
+        except Exception:
+            if not gave_up:
+                return                       # try again on the next idle
+        sender.Idling -= status["handler"]
+
+    status["handler"] = EventHandler[IdlingEventArgs](on_idling)
+    uiapp.Idling += status["handler"]
 
 
 def start_region_sketch(rtype):
     """Start Revit's own Filled Region sketch with this type.
 
-    The API cannot choose the type of the Filled Region command, so a tiny
-    temporary region of that type is created in the active view, selected, and
-    'Create Similar' is posted. The temporary region is removed afterwards.
+    When Revit accepts a direct placement request for the type, nothing else is
+    added to the model. Otherwise a tiny temporary region of that type is
+    created in the active view, selected, and 'Create Similar' is posted. The
+    temporary region is removed afterwards.
     """
+    if uidoc.CanPlaceElementType(rtype):
+        uidoc.PostRequestForElementTypePlacement(rtype)
+        return
+
     view = uidoc.ActiveView
     o, r, u = view.Origin, view.RightDirection, view.UpDirection
     c = o
@@ -654,9 +674,8 @@ def start_region_sketch(rtype):
     ids = List[ElementId]()
     ids.Add(reg.Id)
     uidoc.Selection.SetElementIds(ids)
-    _PENDING["id"], _PENDING["uidoc"], _PENDING["tries"] = reg.Id, uidoc, 0
     uiapp = HOST_APP.uiapp
-    uiapp.Idling += _IDLING_HANDLER
+    delete_after_sketch(uiapp, uidoc, reg.Id)
     uiapp.PostCommand(RevitCommandId.LookupPostableCommandId(PostableCommand.CreateSimilar))
 
 
