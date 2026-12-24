@@ -182,6 +182,12 @@ class Info(object):
 
 
 errors = []
+unread = {"STRC": 0, "ARCH": 0}     # elements that could not be read, per model
+
+
+def read_failed(tag, text):
+    errors.append(text)
+    unread[tag] = unread.get(tag, 0) + 1
 
 
 class Span(object):
@@ -198,10 +204,11 @@ def collect(document, xf=None, tag=""):
             continue
         try:
             info = Info(e, xf)
-            if info.loops:
-                res.append(info)
-        except Exception as ex:
-            errors.append("{} {}:\n{}".format(tag, e.Id, traceback.format_exc()))
+            if not info.loops:
+                raise Exception("no boundary found")
+            res.append(info)
+        except Exception:
+            read_failed(tag, "{} {}:\n{}".format(tag, e.Id, traceback.format_exc()))
     return res
 
 
@@ -301,7 +308,7 @@ def collect_floor_holes(document, xf=None, tag="", pad=0.0):
             if holes:
                 res.append(FloorInfo(e, holes, xf, pad))
         except Exception:
-            errors.append("{} floor {}:\n{}".format(tag, e.Id, traceback.format_exc()))
+            read_failed(tag, "{} floor {}:\n{}".format(tag, e.Id, traceback.format_exc()))
     return res
 
 
@@ -1028,25 +1035,111 @@ def pair_match(p, q, tol=SYM_TOL):
 
 
 def view_z_range(view):
-    """(bottom, cut) elevations of a plan view's view range, None for other views."""
+    """(lowest, highest) elevation a plan view shows between its cut plane and its view depth,
+    None for other views. A ceiling plan looks up, so its view depth is the highest one."""
     if not isinstance(view, ViewPlan):
         return None
     vr = view.GetViewRange()
+    far = 1.0e6 if view.ViewType == ViewType.CeilingPlan else -1.0e6
 
     def z(plane):
-        lvl = None
-        try:
-            lvl = doc.GetElement(vr.GetLevelId(plane))
-            if not isinstance(lvl, Level):
-                lvl = None
-        except Exception:
-            pass
-        if lvl is None:
-            if plane == PlanViewPlane.ViewDepthPlane:
-                return -1.0e6
+        lid = vr.GetLevelId(plane)
+        if lid == PlanViewRange.Unlimited:
+            return far
+        lvl = doc.GetElement(lid)
+        if not isinstance(lvl, Level):
             lvl = view.GenLevel
-        return (lvl.Elevation if lvl is not None else 0.0) + vr.GetOffset(plane)
-    return z(PlanViewPlane.ViewDepthPlane), z(PlanViewPlane.CutPlane)
+            if lvl is None:
+                return far if plane == PlanViewPlane.ViewDepthPlane else 0.0
+            others = sorted(l.Elevation for l in FilteredElementCollector(doc).OfClass(Level))
+            if lid == PlanViewRange.LevelBelow:
+                below = [e for e in others if e < lvl.Elevation - TOL]
+                return (below[-1] + vr.GetOffset(plane)) if below else far
+            if lid == PlanViewRange.LevelAbove:
+                above = [e for e in others if e > lvl.Elevation + TOL]
+                return (above[0] + vr.GetOffset(plane)) if above else 1.0e6
+        return lvl.Elevation + vr.GetOffset(plane)
+    ends = (z(PlanViewPlane.ViewDepthPlane), z(PlanViewPlane.CutPlane))
+    return min(ends), max(ends)
+
+
+# ---------------------------------------------------------------- which view shows which change
+class CloudRequest(object):
+    """The area of one change: points for the cloud and the heights it is visible at."""
+    def __init__(self, *loops):
+        self.ident = ""
+        self.pts = [p for l in loops for p in l.pts]
+        self.z0 = min(l.z0 for l in loops)
+        self.z1 = max(l.z1 for l in loops)
+        if any(l.parent.is_floor for l in loops):
+            # Revit also shows floors that are up to 4 feet below the bottom of the view range
+            self.z1 += FLOOR_BELOW_VIEW
+
+    def named(self, ident):
+        self.ident = ident
+        return self
+
+
+def height_request(e, target):
+    """Cloud area of a shaft whose heights change: visible on the levels it had and gets."""
+    req = CloudRequest(*e.loops)
+    req.z0, req.z1 = min(e.z0, target.z0), max(e.z1, target.z1)
+    return req
+
+
+class CloudView(object):
+    """A 2D view that can receive clouds, with the range and the crop that limit what it shows."""
+    def __init__(self, view, sheet=""):
+        self.view = view
+        self.sheet = sheet
+        # a primary view and its dependents show the same clouds
+        primary = view.GetPrimaryViewId()
+        self.family = str(view.Id if primary == ElementId.InvalidElementId else primary)
+        self.zr = view_z_range(view)
+        self.crop = None
+        if self.zr is not None and view.CropBoxActive:
+            box = view.CropBox
+            self.crop = (box.Transform.Inverse, box.Min, box.Max)
+
+    def shows(self, req):
+        if self.zr is None:
+            return True                     # section, elevation, detail: not checked
+        if req.z0 > self.zr[1] + TOL or req.z1 < self.zr[0] - TOL:
+            return False
+        if self.crop is None:
+            return True
+        inv, lo, hi = self.crop
+        pts = [inv.OfPoint(p) for p in req.pts]
+        return (min(p.X for p in pts) <= hi.X and max(p.X for p in pts) >= lo.X and
+                min(p.Y for p in pts) <= hi.Y and max(p.Y for p in pts) >= lo.Y)
+
+
+def suggest_views(cloud_views, active, requests):
+    """The active view, plus the best matching plan for every change it does not show."""
+    def rank(cv):
+        v = cv.view
+        return (cv.family != active.family, v.ViewType != active.view.ViewType, v.GetTypeId() != active.view.GetTypeId(),
+                not cv.sheet, cv.family != str(v.Id), v.Name)
+    chosen = [active]
+    ranked = sorted((cv for cv in cloud_views if cv is not active and cv.zr is not None), key=rank)
+    for req in requests:
+        if any(cv.shows(req) for cv in chosen):
+            continue
+        for cv in ranked:
+            if cv.shows(req):
+                chosen.append(cv)
+                break
+    return chosen
+
+
+def sheet_numbers():
+    """View Id text -> number of the sheet the view is placed on."""
+    res = {}
+    for vp in FilteredElementCollector(doc).OfClass(Viewport):
+        sheet = doc.GetElement(vp.SheetId)
+        if sheet is not None:
+            res[str(vp.ViewId)] = sheet.SheetNumber
+    return res
 
 
 def comments_param(el):
@@ -1170,7 +1263,10 @@ import clr
 clr.AddReference("PresentationFramework")
 clr.AddReference("PresentationCore")
 clr.AddReference("WindowsBase")
-from System.Windows import FontWeights, Visibility
+clr.AddReference("System.Data")
+from System import Type
+from System.Data import DataTable
+from System.Windows import FontWeights, SystemParameters, Visibility
 from System.Windows.Controls import ListBoxItem, StackPanel, TextBlock
 from System.Windows.Media import BrushConverter
 
@@ -1310,7 +1406,8 @@ RESULT_XAML = """
       <StackPanel Margin="14,0,0,0" VerticalAlignment="Center">
         <TextBlock x:Name="title" Text="Sync complete" FontSize="18" FontWeight="SemiBold"
                    Foreground="#111827"/>
-        <TextBlock x:Name="subtitle" Foreground="#6B7280" Margin="0,2,0,0"/>
+        <TextBlock x:Name="subtitle" Foreground="#6B7280" Margin="0,2,0,0"
+                   TextWrapping="Wrap" MaxWidth="300"/>
       </StackPanel>
     </StackPanel>
     <UniformGrid Columns="3" Margin="-4,20,-4,0">
@@ -1342,6 +1439,230 @@ RESULT_XAML = """
   </StackPanel>
 </Window>
 """
+
+
+CHECK_COLUMN = """
+        <DataGridTemplateColumn Header="Apply" SortMemberPath="Apply" Width="Auto" MinWidth="52">
+          <DataGridTemplateColumn.CellTemplate>
+            <DataTemplate>
+              <CheckBox HorizontalAlignment="Center" VerticalAlignment="Center"
+                        IsChecked="{Binding Apply, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+            </DataTemplate>
+          </DataGridTemplateColumn.CellTemplate>
+        </DataGridTemplateColumn>
+"""
+
+GRID_OPTIONS = """AutoGenerateColumns="False" CanUserAddRows="False" CanUserDeleteRows="False"
+              CanUserResizeRows="False" SelectionMode="Extended" SelectionUnit="FullRow"
+              HeadersVisibility="Column" GridLinesVisibility="Horizontal"
+              HorizontalGridLinesBrush="#E5E7EB" BorderBrush="#D0D5DD" Background="White"
+              RowHeaderWidth="0" """
+
+PREVIEW_XAML = """
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="STRC to ARCH" WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
+        ResizeMode="CanResizeWithGrip" Background="White" FontFamily="Segoe UI" FontSize="13">
+  <Window.Resources>
+""" + STYLES_XAML + """
+    <Style x:Key="Cell" TargetType="TextBlock">
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+      <Setter Property="Margin" Value="6,4"/>
+    </Style>
+  </Window.Resources>
+  <Grid Margin="20,16,20,16">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="3*" MinHeight="90"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="2*" MinHeight="70"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <TextBlock x:Name="heading" Text="Review the changes" FontSize="18" FontWeight="SemiBold"
+               Foreground="#111827"/>
+    <Border x:Name="warn_box" Grid.Row="1" Visibility="Collapsed" Background="#FEF3F2"
+            CornerRadius="6" Padding="12,8" Margin="0,10,0,0">
+      <TextBlock x:Name="warn_text" TextWrapping="Wrap" Foreground="#B42318"/>
+    </Border>
+    <WrapPanel Grid.Row="2" Margin="0,10,0,6">
+      <Button Content="Check All" Padding="10,3" Margin="0,0,6,4" Click="check_all_click"/>
+      <Button Content="Check None" Padding="10,3" Margin="0,0,6,4" Click="check_none_click"/>
+      <Button Content="Check Highlighted" Padding="10,3" Margin="0,0,6,4"
+              Click="check_selected_click"/>
+      <Button Content="Uncheck Highlighted" Padding="10,3" Margin="0,0,6,4"
+              Click="uncheck_selected_click"/>
+      <Button Content="Uncheck Removals" Padding="10,3" Margin="0,0,6,4"
+              Click="uncheck_removals_click"/>
+    </WrapPanel>
+    <DataGrid x:Name="changes_grid" Grid.Row="3" """ + GRID_OPTIONS + """>
+      <DataGrid.Columns>""" + CHECK_COLUMN + """
+        <DataGridTextColumn Header="Change" Binding="{Binding Change}" IsReadOnly="True"
+                            Width="Auto" MinWidth="80" ElementStyle="{StaticResource Cell}"/>
+        <DataGridTextColumn Header="Element" Binding="{Binding Element}" IsReadOnly="True"
+                            Width="2*" MinWidth="130" ElementStyle="{StaticResource Cell}"/>
+        <DataGridTextColumn Header="Level" Binding="{Binding Level}" IsReadOnly="True"
+                            Width="2*" MinWidth="110" ElementStyle="{StaticResource Cell}"/>
+        <DataGridTextColumn Header="Size (ft)" Binding="{Binding Size}" IsReadOnly="True"
+                            Width="Auto" MinWidth="90" ElementStyle="{StaticResource Cell}"/>
+        <DataGridTextColumn Header="Details" Binding="{Binding Details}" IsReadOnly="True"
+                            Width="3*" MinWidth="160" ElementStyle="{StaticResource Cell}"/>
+      </DataGrid.Columns>
+    </DataGrid>
+    <TextBlock Grid.Row="4" Text="Views that receive the revision clouds" FontWeight="SemiBold"
+               Foreground="#111827" Margin="0,12,0,6"/>
+    <DataGrid x:Name="views_grid" Grid.Row="5" """ + GRID_OPTIONS + """>
+      <DataGrid.Columns>""" + CHECK_COLUMN + """
+        <DataGridTextColumn Header="View" Binding="{Binding View}" IsReadOnly="True"
+                            Width="3*" MinWidth="160" ElementStyle="{StaticResource Cell}"/>
+        <DataGridTextColumn Header="Type" Binding="{Binding Type}" IsReadOnly="True"
+                            Width="Auto" MinWidth="100" ElementStyle="{StaticResource Cell}"/>
+        <DataGridTextColumn Header="Level" Binding="{Binding Level}" IsReadOnly="True"
+                            Width="2*" MinWidth="100" ElementStyle="{StaticResource Cell}"/>
+        <DataGridTextColumn Header="Sheet" Binding="{Binding Sheet}" IsReadOnly="True"
+                            Width="Auto" MinWidth="80" ElementStyle="{StaticResource Cell}"/>
+      </DataGrid.Columns>
+    </DataGrid>
+    <DockPanel Grid.Row="6" Margin="0,12,0,0" LastChildFill="True">
+      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+        <Button Content="Cancel" Style="{StaticResource GhostButton}" IsCancel="True"
+                Click="cancel_click" Margin="10,0,10,0"/>
+        <Button x:Name="btn_apply" Content="Apply" Style="{StaticResource PrimaryButton}"
+                Click="apply_click"/>
+      </StackPanel>
+      <TextBlock x:Name="count_text" VerticalAlignment="Center" TextWrapping="Wrap"
+                 Foreground="#374151"/>
+    </DockPanel>
+  </Grid>
+</Window>
+"""
+
+
+class Change(object):
+    """One row of the preview. keep(): takes the change out of the run when it is not ticked."""
+    def __init__(self, kind, element, loops, details, keep, ticked=True, cloud=True):
+        self.kind = kind
+        self.element = element
+        self.details = details
+        self.keep = keep
+        self.ticked = ticked
+        self.level = level_text(min(l.z0 for l in loops), max(l.z1 for l in loops))
+        self.size = _size(loops[0]) if len(loops) == 1 else "{} boundaries".format(len(loops))
+        self.request = CloudRequest(*loops) if cloud else None
+
+
+def new_table(*names):
+    """DataTable with a tick column; every other column is text."""
+    table = DataTable("Rows")
+    table.Columns.Add("Apply", Type.GetType("System.Boolean"))
+    table.Columns.Add("Index", Type.GetType("System.Int32"))
+    for name in names:
+        table.Columns.Add(name, Type.GetType("System.String"))
+    return table
+
+
+def add_row(table, index, ticked, **values):
+    row = table.NewRow()
+    row["Apply"] = bool(ticked)
+    row["Index"] = index
+    for name, value in values.items():
+        row[name] = value
+    table.Rows.Add(row)
+
+
+def ticked_rows(table):
+    return [int(row["Index"]) for row in table.Rows if row["Apply"] == True]
+
+
+class PreviewWindow(forms.WPFWindow):
+    """Every detected change and the views for the clouds, each with a tick box."""
+    def __init__(self, changes, cloud_views, chosen, warning):
+        forms.WPFWindow.__init__(self, PREVIEW_XAML, literal_string=True)
+        area = SystemParameters.WorkArea                # already in scaled units
+        self.Width = min(1100.0, area.Width * 0.94)
+        self.Height = min(760.0, area.Height * 0.92)
+        self.changes = changes
+        self.cloud_views = cloud_views
+        self.accepted = False
+        self.busy = True
+        # which views show which change, worked out once so that ticking stays fast
+        self.shown_in = [set(j for j, cv in enumerate(cloud_views)
+                             if c.request is not None and cv.shows(c.request)) for c in changes]
+
+        self.changes_table = new_table("Change", "Element", "Level", "Size", "Details")
+        for i, c in enumerate(changes):
+            add_row(self.changes_table, i, c.ticked, Change=c.kind, Element=c.element,
+                    Level=c.level, Size=c.size, Details=c.details)
+        self.views_table = new_table("View", "Type", "Level", "Sheet")
+        for j, cv in enumerate(cloud_views):
+            level = getattr(cv.view, "GenLevel", None)
+            add_row(self.views_table, j, cv in chosen, View=cv.view.Name,
+                    Type=VIEW_KINDS.get(cv.view.ViewType, str(cv.view.ViewType)),
+                    Level=level.Name if level is not None else "", Sheet=cv.sheet)
+        self.changes_grid.ItemsSource = self.changes_table.DefaultView
+        self.views_grid.ItemsSource = self.views_table.DefaultView
+        if warning:
+            self.warn_text.Text = warning
+            self.warn_box.Visibility = Visibility.Visible
+        self.changes_table.ColumnChanged += self.on_ticked
+        self.views_table.ColumnChanged += self.on_ticked
+        self.busy = False
+        self.update_count()
+
+    def update_count(self):
+        ticked = ticked_rows(self.changes_table)
+        views = set(ticked_rows(self.views_table))
+        text = "{} of {} change(s) ticked, {} of them removal(s).".format(
+            len(ticked), len(self.changes),
+            len([i for i in ticked if self.changes[i].kind == REMOVE]))
+        hidden = [i for i in ticked if self.changes[i].request is not None
+                  and not (self.shown_in[i] & views)]
+        if hidden:
+            text += "\n{} ticked change(s) are not visible in any ticked view: no cloud.".format(
+                len(hidden))
+        self.count_text.Text = text
+        self.btn_apply.IsEnabled = bool(ticked)
+
+    def on_ticked(self, sender, args):
+        if not self.busy:
+            self.update_count()
+
+    def set_rows(self, rows, value):
+        self.busy = True
+        try:
+            for row in list(rows):
+                row["Apply"] = value
+                row.EndEdit()
+        finally:
+            self.busy = False
+        self.update_count()
+
+    def check_all_click(self, sender, args):
+        self.set_rows(self.changes_table.Rows, True)
+
+    def check_none_click(self, sender, args):
+        self.set_rows(self.changes_table.Rows, False)
+
+    def check_selected_click(self, sender, args):
+        self.set_rows(self.changes_grid.SelectedItems, True)
+
+    def uncheck_selected_click(self, sender, args):
+        self.set_rows(self.changes_grid.SelectedItems, False)
+
+    def uncheck_removals_click(self, sender, args):
+        self.set_rows([r for r in self.changes_table.Rows if r["Change"] == REMOVE], False)
+
+    def apply_click(self, sender, args):
+        for grid in (self.changes_grid, self.views_grid):
+            grid.CommitEdit()                           # the cell, then the row
+            grid.CommitEdit()
+        self.accepted = True
+        self.Close()
+
+    def cancel_click(self, sender, args):
+        self.Close()
 
 
 class ViewPicker(forms.WPFWindow):
@@ -1419,13 +1740,12 @@ class ResultWindow(forms.WPFWindow):
         self.Close()
 
 
-def show_result(n_upd, n_rem, n_add, view_name, note=None, ok=True, sym=None):
+def show_result(n_upd, n_rem, n_add, cloud_text, note=None, ok=True, sym=None):
     w = ResultWindow()
     w.n_upd.Text = str(n_upd)
     w.n_rem.Text = str(n_rem)
     w.n_add.Text = str(n_add)
-    w.subtitle.Text = ("Clouds placed on '{}'".format(view_name) if cloud_requests
-                       else "No boundary changes, so no clouds were needed")
+    w.subtitle.Text = cloud_text
     if sym:
         w.subtitle.Text += "\n" + sym
     if not ok:
@@ -1443,7 +1763,7 @@ def show_result(n_upd, n_rem, n_add, view_name, note=None, ok=True, sym=None):
 VERBOSE = False     # True: also print the full tables in the pyRevit output window
 DEBUG = False       # True: only print what the tool sees and why (output window), change NOTHING
 FLOOR_HOLE_COVERS_SHAFT = False   # True: an STRC floor-sketch hole counts as 'already there' for an ARCH shaft loop, so no shaft is created for it
-AUTO_REMOVE = True  # True: also remove STRC loops that no longer exist in ARCH
+AUTO_REMOVE = True  # True: removals are ticked in the preview, False: they are listed but not ticked
 SYNC_HEIGHTS = True  # True: also sync Base/Top constraint (absolute heights) with ARCH
 HEIGHT_TOL = 1.0 / 64.0 / 12.0   # height difference that counts as a change: 1/64"
 SHAFT_INPLACE = True    # True: edit the shaft sketch in place and keep/redraw its symbolic X lines
@@ -1456,6 +1776,7 @@ ARCH_FLOOR_HOLES = True   # True: ARCH floors cut by their sketch loops count as
                           #       (new ones are added to the matching STRC floor sketch)
 FLOOR_Z_TOL = 0.5         # feet: floor-vs-floor height tolerance (ARCH finish vs STRC slab)
 FLOOR_Z_PAD = 0.0    # (ARCH_FLOOR_HOLES only) feet added above AND below an ARCH floor
+FLOOR_BELOW_VIEW = 4.0    # feet: a floor this far below the view range still counts as visible in a plan
 FLOOR_MERGE_GAP = 1.0 / 12.0     # same-shape floor holes with heights within 1" become one opening
 SYMBOL_LINES = False             # True: keep a DETAIL line across two corners of every opening (view-based, not the shaft symbolic line)
 SYMBOL_STYLE = None              # line style name for the symbol lines, e.g. "Medium Lines" (None = current)
@@ -1503,16 +1824,17 @@ if link is None:
 ldoc = link.GetLinkDocument()
 xf = link.GetTotalTransform()
 
+VIEW_KINDS = {ViewType.FloorPlan: "Floor plan", ViewType.CeilingPlan: "Ceiling plan",
+              ViewType.EngineeringPlan: "Structural plan", ViewType.Section: "Section",
+              ViewType.Elevation: "Elevation", ViewType.Detail: "Detail view"}
+
 # clouds go on the view you are working in (a list only appears if it is not a 2D view)
 av = doc.ActiveView
 if (not av.IsTemplate) and av.ViewType in VIEW_TYPES:
     cloud_view = av
 else:
-    kinds = {ViewType.FloorPlan: "Floor plan", ViewType.CeilingPlan: "Ceiling plan",
-             ViewType.EngineeringPlan: "Structural plan", ViewType.Section: "Section",
-             ViewType.Elevation: "Elevation", ViewType.Detail: "Detail view"}
     plan_types = (ViewType.FloorPlan, ViewType.CeilingPlan, ViewType.EngineeringPlan)
-    entries = [(v.Name, kinds.get(v.ViewType, str(v.ViewType)), v)
+    entries = [(v.Name, VIEW_KINDS.get(v.ViewType, str(v.ViewType)), v)
                for v in FilteredElementCollector(doc).OfClass(View)
                if not v.IsTemplate and v.ViewType in VIEW_TYPES]
     entries.sort(key=lambda t: (0 if t[2].ViewType in plan_types else 1, t[0]))
@@ -1586,7 +1908,6 @@ for f, a in f_pairs:
     dev = deviation(f, a)
     if dev > TOL:
         f_changed.append((f, a, dev))
-f_del = f_unmatched if AUTO_REMOVE else []
 
 changed = []                                        # (strc loop, arch loop, deviation)
 for s, a in pairs:
@@ -1615,7 +1936,6 @@ for l in new_loops:
             break
     else:
         new_floor.append([l, l.z0, l.z1])
-new_loops = shaft_new
 
 # new ARCH floor holes go into the sketch of every STRC floor that has material there
 floor_adds = {}                                     # floor Id text -> (floor element, [ARCH loops])
@@ -1629,7 +1949,6 @@ for rep_loop, fz0, fz1 in new_floor:
         continue
     for t in targets:
         floor_adds.setdefault(str(t.el.Id), (t.el, []))[1].append(rep_loop)
-n_floor_added = sum(len(v[1]) for v in floor_adds.values())
 
 # Base/Top constraint: compare each STRC opening with the ARCH opening its loops pair with
 height_changes = {}                                 # STRC Info -> ARCH Info (or Span)
@@ -1777,9 +2096,14 @@ def lacks_symbolic(e, final):
 
 
 # shafts that only need their X lines count as work too, as long as there is a shaft to copy from
+planned = dict((s, a) for s, a, dev in changed)
 no_symbolic = []
 if SHAFT_INPLACE and ADD_MISSING_SYMBOLIC:
-    no_symbolic = [e for e in strc if lacks_symbolic(e, [l.curves for l in e.loops])]
+    for e in strc:
+        kept = [l for l in e.loops if l not in del_loops]
+        if (lacks_symbolic(e, [l.curves for l in kept]) or
+                lacks_symbolic(e, [planned[l].curves if l in planned else l.curves for l in kept])):
+            no_symbolic.append(e)
 add_symbolic = bool(no_symbolic) and get_template() is not None
 
 
@@ -1789,6 +2113,9 @@ def up_to_date_alert():
         extra = ("\n\n{} shaft(s) without symbolic lines were left as they are: no shaft with "
                  "symbolic lines was found in STRC or in the ARCH link to copy.").format(
                      len(no_symbolic))
+    if errors:
+        extra += ("\n\n{} element(s) could not be read and were not compared. Details are in the "
+                  "output window.").format(len(errors))
     forms.alert("Already up to date - nothing to change.\n"
                 "All STRC loops match ARCH within 1/256\".\n\n"
                 "STRC: {} shaft-opening loops + {} floor-sketch hole loops ({} floors with holes)\n"
@@ -1800,27 +2127,140 @@ def up_to_date_alert():
                 title="STRC to ARCH", warn_icon=False, exitscript=True)
 
 
-if (not (changed or del_loops or new_loops or floor_adds or height_changes or f_changed or f_del)
-        and not SYMBOL_LINES and not add_symbolic):
-    up_to_date_alert()
+# ---------------------------------------------------------------- preview: choose what to apply
+REMOVE, UPDATE, ADD, HEIGHT, X_LINES = "Remove", "Update", "Add", "Height", "Add X lines"
+all_levels = sorted(FilteredElementCollector(doc).OfClass(Level), key=lambda l: l.Elevation)
 
-# ---------------------------------------------------------------- apply everything detected (no dialog)
-sel_changed = changed
-sel_del = del_loops if AUTO_REMOVE else []
-sel_new = new_loops
-if (not (sel_changed or sel_del or sel_new or floor_adds or height_changes or f_changed or f_del)
-        and not SYMBOL_LINES and not add_symbolic):
-    forms.alert("Only loops without an ARCH counterpart were found and AUTO_REMOVE is off.",
-                exitscript=True)
+
+def level_text(z0, z1):
+    """STRC level names for a height range; a floor just below its level belongs to that level."""
+    def name(z):
+        below = [l for l in all_levels if l.Elevation <= z + 0.5]
+        return below[-1].Name if below else (all_levels[0].Name if all_levels else "")
+    a, b = name(z0), name(z1)
+    # a floor lies between two level names only because of its own thickness
+    return b if a == b or z1 - z0 < 3.0 else "{} to {}".format(a, b)
+
+
+def off_text(dev):
+    return "Off by {:.3f} in".format(dev * 12.0)
+
+
+def list_changes():
+    """Every detected change as a preview row. keep() is called for the rows that stay ticked."""
+    rows = []
+    # A shaft that could not be read looks exactly like a shaft that does not exist. Unread ARCH
+    # elements make removals doubtful, unread STRC elements make additions doubtful.
+    remove_ok = AUTO_REMOVE and not unread["ARCH"]
+    add_ok = not unread["STRC"]
+    for l in del_loops:
+        rows.append(Change(REMOVE, "Shaft {}, boundary {} of {}".format(
+            l.parent.el.Id, l.idx, len(l.parent.loops)), [l], "Not in the ARCH link",
+            lambda l=l: sel_del.append(l), remove_ok))
+    for l in f_unmatched:
+        rows.append(Change(REMOVE, "Floor {}, hole {}".format(l.parent.el.Id, l.idx), [l],
+                           "Not in the ARCH link", lambda l=l: f_del.append(l), remove_ok))
+    for item in all_changed:
+        l, a, dev = item
+        rows.append(Change(UPDATE, "Shaft {}, boundary {} of {}".format(
+            l.parent.el.Id, l.idx, len(l.parent.loops)), [l, a], off_text(dev),
+            lambda item=item: sel_changed.append(item)))
+        rows[-1].size = "{} to {}".format(_size(l), _size(a))
+    for item in all_f_changed:
+        l, a, dev = item
+        row = Change(UPDATE, "Floor {}, hole {}".format(l.parent.el.Id, l.idx), [l], off_text(dev),
+                     lambda item=item: f_changed.append(item))
+        row.size = "{} to {}".format(_size(l), _size(a))
+        row.request.pts = row.request.pts + list(a.pts)
+        rows.append(row)
+    for e, target in all_heights.items():
+        rows.append(Change(HEIGHT, "Shaft {}".format(e.el.Id), e.loops,
+                           "Z {:.2f} to {:.2f} ft becomes {:.2f} to {:.2f} ft".format(
+                               e.z0, e.z1, target.z0, target.z1),
+                           lambda e=e, target=target: height_changes.__setitem__(e, target)))
+        rows[-1].request = height_request(e, target)
+    for l in shaft_new:
+        rows.append(Change(ADD, "New shaft (ARCH {}, boundary {} of {})".format(
+            l.parent.el.Id, l.idx, len(l.parent.loops)), [l], "Only in the ARCH link",
+            lambda l=l: sel_new.append(l), add_ok))
+    for fid, (floor, reps) in all_floor_adds.items():
+        for l in reps:
+            row = Change(ADD, "New hole in floor {}".format(floor.Id), [l], "Only in the ARCH link",
+                         lambda fid=fid, floor=floor, l=l:
+                         floor_adds.setdefault(fid, (floor, []))[1].append(l), add_ok)
+            rows.append(row)
+    if add_symbolic:
+        for e in no_symbolic:
+            rows.append(Change(X_LINES, "Shaft {}".format(e.el.Id), e.loops,
+                               "Replaced by a copy with X lines: new ElementId",
+                               lambda e=e: sel_symbolic.add(e), cloud=False))
+    return rows
+
+
+# the full lists that were detected; the sel_ lists and floor_adds hold what stays ticked
+all_changed, all_f_changed = changed, f_changed
+all_heights, all_floor_adds = height_changes, floor_adds
+sel_changed, sel_del, sel_new, sel_symbolic = [], [], [], set()
+f_changed, f_del, height_changes, floor_adds = [], [], {}, {}
+clouds_on = []                      # CloudView objects that receive the clouds
+n_unticked = 0
+
+changes = list_changes()
+if not changes and not SYMBOL_LINES:
+    up_to_date_alert()
+if changes:
+    on_sheet = sheet_numbers()
+    active_cv = CloudView(cloud_view, on_sheet.get(str(cloud_view.Id), ""))
+    plans = [v for v in FilteredElementCollector(doc).OfClass(ViewPlan)
+             if not v.IsTemplate and v.ViewType in VIEW_TYPES and v.Id != cloud_view.Id]
+    plans.sort(key=lambda v: (v.GenLevel.Elevation if v.GenLevel is not None else 0.0, v.Name))
+    all_views = [active_cv]
+    for v in plans:
+        try:
+            all_views.append(CloudView(v, on_sheet.get(str(v.Id), "")))
+        except Exception:
+            errors.append("View {}:\n{}".format(v.Name, traceback.format_exc()))
+    warnings = []
+    if unread["ARCH"]:
+        warnings.append("{} ARCH element(s) could not be read, so an opening may look removed when "
+                        "it is not. Removals are not ticked: check each one first.".format(
+                            unread["ARCH"]))
+    if unread["STRC"]:
+        warnings.append("{} STRC element(s) could not be read, so an existing opening may look "
+                        "missing. Additions are not ticked: check each one first.".format(
+                            unread["STRC"]))
+    preview = PreviewWindow(
+        changes, all_views,
+        suggest_views(all_views, active_cv, [c.request for c in changes if c.request is not None]),
+        "\n".join(warnings))
+    preview.ShowDialog()
+    if not preview.accepted:
+        script.exit()
+    ticked = ticked_rows(preview.changes_table)
+    for i in ticked:
+        changes[i].keep()
+    n_unticked = len(changes) - len(ticked)
+    clouds_on = [all_views[j] for j in ticked_rows(preview.views_table)]
 
 # ---------------------------------------------------------------- apply
 done, failed, cloud_failed = [], [], []
+n_clouds = {}                       # view name -> number of clouds placed
 
 
-cloud_requests = []                 # (points, ident): turned into merged clouds at the end
+cloud_requests = []                 # CloudRequest: turned into merged clouds at the end
+tally = {"upd": 0, "rem": 0, "add": 0}      # what really succeeded, for the result window
 
 
-def run_group(kind, ident, action, clouds):
+def succeeded(kind, ident, clouds=(), upd=0, rem=0, add=0):
+    """Record a finished change: its clouds and its numbers for the result window."""
+    done.append((kind, ident))
+    cloud_requests.extend(c.named(ident) for c in clouds)
+    tally["upd"] += upd
+    tally["rem"] += rem
+    tally["add"] += add
+
+
+def run_group(kind, ident, action, clouds, **counts):
     """Run action (opening edit) in its own SubTransaction; remember what needs a cloud."""
     st = SubTransaction(doc)
     st.Start()
@@ -1831,9 +2271,23 @@ def run_group(kind, ident, action, clouds):
         st.RollBack()
         failed.append((kind, ident, traceback.format_exc()))
         return
-    done.append((kind, ident))
-    for pts in clouds:
-        cloud_requests.append((pts, ident))
+    succeeded(kind, ident, clouds, **counts)
+
+
+def boundary_changes(e):
+    """(boundaries to keep or update, clouds, number updated, number removed) of an STRC shaft."""
+    final, clouds, n_upd, n_rem = [], [], 0, 0
+    for l in e.loops:
+        if l in upd_map:
+            final.append(upd_map[l].curves)
+            clouds.append(CloudRequest(l, upd_map[l]))
+            n_upd += 1
+        elif l in del_set:
+            clouds.append(CloudRequest(l))
+            n_rem += 1
+        else:
+            final.append(l.curves)
+    return final, clouds, n_upd, n_rem
 
 
 def cancel_run():
@@ -1882,13 +2336,12 @@ try:
             if "Cleanup problem" in tb_:
                 break                                   # edit mode is stuck: do not start more scopes
             continue
-        done.append(("FLOOR", ident))
+        clouds = [CloudRequest(l) for l in dels + adds]
         for l, a in repl.items():
-            cloud_requests.append((list(l.pts) + list(a.pts), ident))
-        for l in dels:
-            cloud_requests.append((list(l.pts), ident))
-        for a in adds:
-            cloud_requests.append((list(a.pts), ident))
+            # the heights of the STRC floor: the ARCH loop can belong to a shaft of many levels
+            clouds.append(CloudRequest(l))
+            clouds[-1].pts.extend(a.pts)
+        succeeded("FLOOR", ident, clouds, upd=len(repl), rem=len(dels), add=len(adds))
 
     # STRC shafts: edit the sketch in place (keeps ElementId, parameters and the symbolic X lines);
     # new shafts are copies of an STRC shaft that already has symbolic lines. Outside any transaction.
@@ -1920,17 +2373,8 @@ try:
 
     if SHAFT_INPLACE:
         for e in strc:
-            final, clouds, boundary = [], [], False
-            for l in e.loops:
-                if l in upd_map:
-                    final.append(upd_map[l].curves)
-                    clouds.append(list(l.pts) + list(upd_map[l].pts))
-                    boundary = True
-                elif l in del_set:
-                    clouds.append(list(l.pts))
-                    boundary = True
-                else:
-                    final.append(l.curves)
+            final, clouds, n_upd, n_rem = boundary_changes(e)
+            boundary = bool(clouds)
             extra = host_extra(e)
             if (not boundary and not extra) or not (final or extra):
                 continue
@@ -1948,13 +2392,10 @@ try:
                 continue
             inplace.add(e)
             n_inplace += 1
-            done.append(("SKETCH", ident))
-            for pts in clouds:
-                cloud_requests.append((pts, ident))
-            for parent, ls in host_groups.get(e, []):
-                n_hosted += len(ls)
-                for l in ls:
-                    cloud_requests.append((list(l.pts), ident))
+            hosted = [l for parent, ls in host_groups.get(e, []) for l in ls]
+            n_hosted += len(hosted)
+            succeeded("SKETCH", ident, clouds + [CloudRequest(l) for l in hosted],
+                      upd=n_upd, rem=n_rem, add=len(hosted))
         # hosts that could not be edited in place: their new boundaries are created the usual way
         for h, gl in host_groups.items():
             if h not in inplace:
@@ -1986,9 +2427,7 @@ try:
                 if made:
                     created_ok.add(parent)
                     n_template += 1
-                    done.append(("CREATE", ident))
-                    for l in ls:
-                        cloud_requests.append((list(l.pts), ident))
+                    succeeded("CREATE", ident, [CloudRequest(l) for l in ls], add=len(ls))
                 if stuck:
                     break
 
@@ -1997,7 +2436,9 @@ try:
     if SHAFT_INPLACE and ADD_MISSING_SYMBOLIC and not stuck:
         todo = []
         for e in strc:
-            final = [upd_map[l].curves if l in upd_map else l.curves for l in e.loops if l not in del_set]
+            if e not in sel_symbolic:
+                continue
+            final = boundary_changes(e)[0]
             if e in inplace:
                 final = final + host_extra(e)
             if lacks_symbolic(e, final):
@@ -2023,7 +2464,13 @@ try:
                         continue
                     replaced.add(e)
                     n_symbol_added += 1
-                    done.append(("SYMBOL", ident))
+                    if e in inplace:                    # its boundary was already recorded
+                        succeeded("SYMBOL", ident)
+                        continue
+                    clouds, n_upd, n_rem = boundary_changes(e)[1:]
+                    if not clouds and heights is not None:
+                        clouds, n_upd = [height_request(e, hc)], 1
+                    succeeded("SYMBOL", ident, clouds, upd=n_upd, rem=n_rem)
 
     try:
         _t = Transaction(doc, "Check document is editable")
@@ -2044,23 +2491,13 @@ try:
                     ("\n".join(causes[:3]) if causes else "(none recorded - see output window)"),
                     title="STRC to ARCH", exitscript=True)
 
-    n_height_only = 0
     with revit.Transaction("Sync STRC shaft openings to ARCH"):
         # STRC openings: boundary loops updated/removed and/or Base/Top constraint changed
         for e in strc:
             if e in replaced:
                 continue
-            final, clouds, boundary = [], [], False
-            for l in e.loops:
-                if l in upd_map:
-                    final.append(upd_map[l].curves)
-                    clouds.append(list(l.pts) + list(upd_map[l].pts))
-                    boundary = True
-                elif l in del_set:
-                    clouds.append(list(l.pts))
-                    boundary = True
-                else:
-                    final.append(l.curves)
+            final, clouds, n_upd, n_rem = boundary_changes(e)
+            boundary = bool(clouds)
             hc = height_changes.get(e)
             heights = (hc.z0, hc.z1) if hc is not None else None
             if not boundary and heights is None:
@@ -2073,16 +2510,16 @@ try:
                               [])
                 continue
             if boundary and not final:
-                run_group("DELETE", ident, lambda e=e: doc.Delete(e.el.Id), clouds)
+                run_group("DELETE", ident, lambda e=e: doc.Delete(e.el.Id), clouds,
+                          rem=n_rem)
             elif boundary:
                 run_group("REBUILD", ident,
                           lambda e=e, final=final, heights=heights: rebuild_opening(e, final, heights),
-                          clouds)
+                          clouds, upd=n_upd, rem=n_rem)
             else:
-                n_height_only += 1
                 run_group("HEIGHT", ident,
                           lambda e=e, heights=heights: apply_heights(e.el, heights[0], heights[1]),
-                          [list(l.pts) for l in e.loops])
+                          [height_request(e, hc)], upd=1)
 
         # new ARCH loops not made from a template: one plain new opening per ARCH opening
         for parent, ls in groups.items():
@@ -2090,21 +2527,30 @@ try:
                 continue
             run_group("CREATE", "ARCH {} ({} loop(s))".format(parent.el.Id, len(ls)),
                       lambda parent=parent, ls=ls: create_opening(parent, ls),
-                      [list(l.pts) for l in ls])
+                      [CloudRequest(l) for l in ls], add=len(ls))
 
-        # clouds: changes close to each other share one cloud, so clouds never overlap
-        margin = cloud_margin(cloud_view)
-        rects = [uv_rect(cloud_view, pts) + [[ident]] for pts, ident in cloud_requests]
-        for rc in merge_rects(rects, 2.0 * margin):
-            st2 = SubTransaction(doc)
-            st2.Start()
-            try:
-                make_cloud(cloud_view, rev, rc[0] - margin, rc[1] + margin,
-                           rc[2] - margin, rc[3] + margin)
-                st2.Commit()
-            except Exception:
-                st2.RollBack()
-                cloud_failed.append(("CLOUD", ", ".join(rc[4][:3]), traceback.format_exc()))
+        # clouds: every ticked view gets the changes it shows. Changes close to each other share
+        # one cloud, so clouds never overlap.
+        clouded = set()
+        for cv in clouds_on:
+            shown = [i for i, c in enumerate(cloud_requests)
+                     if cv.shows(c) and (cv.family, i) not in clouded]
+            clouded.update((cv.family, i) for i in shown)
+            rects = [uv_rect(cv.view, cloud_requests[i].pts) + [[cloud_requests[i].ident]]
+                     for i in shown]
+            margin = cloud_margin(cv.view)
+            for rc in merge_rects(rects, 2.0 * margin):
+                st2 = SubTransaction(doc)
+                st2.Start()
+                try:
+                    make_cloud(cv.view, rev, rc[0] - margin, rc[1] + margin,
+                               rc[2] - margin, rc[3] + margin)
+                    st2.Commit()
+                    n_clouds[cv.view.Name] = n_clouds.get(cv.view.Name, 0) + 1
+                except Exception:
+                    st2.RollBack()
+                    cloud_failed.append(("CLOUD", "{}: {}".format(
+                        cv.view.Name, ", ".join(rc[4][:3])), traceback.format_exc()))
 
     # ---------------------------------------------------------------- symbol lines (corner to corner)
     if SYMBOL_LINES:
@@ -2168,9 +2614,12 @@ if failed or cloud_failed:
         output.print_code(tb)
     note = "{} change(s) failed, {} cloud(s) failed. Details are in the output window.".format(
         len(failed), len(cloud_failed))
-if (del_loops or f_unmatched) and not AUTO_REMOVE:
-    extra = "{} loop(s) with no ARCH counterpart were skipped (AUTO_REMOVE is off).".format(
-        len(del_loops) + len(f_unmatched))
+if n_unticked:
+    extra = "{} change(s) were not ticked and were left as they are.".format(n_unticked)
+    note = (note + "\n" + extra) if note else extra
+no_cloud = len([c for c in cloud_requests if not any(cv.shows(c) for cv in clouds_on)])
+if no_cloud:
+    extra = "{} change(s) have no cloud: they are not visible in the chosen views.".format(no_cloud)
     note = (note + "\n" + extra) if note else extra
 if fallbacks:
     output.print_md("### In-place sketch edit failed (old delete-and-recreate used, symbolic lines "
@@ -2204,8 +2653,9 @@ if n_hosted:
 if n_symbol_added:
     sym_msgs.append("{} shaft(s) given symbolic lines (replaced by a copy, new ElementId)".format(
         n_symbol_added))
-show_result(len(sel_changed) + n_height_only + len(f_changed), len(sel_del) + len(f_del),
-            len(sel_new) + n_floor_added,
-            cloud_view.Name,
+cloud_text = ("Clouds placed on: " + ", ".join(sorted(n_clouds)) if n_clouds
+              else "No clouds were placed" if cloud_requests
+              else "No boundary changes, so no clouds were needed")
+show_result(tally["upd"], tally["rem"], tally["add"], cloud_text,
             note=note, ok=not (failed or cloud_failed),
             sym=sym_text or "\n".join(sym_msgs) or None)
