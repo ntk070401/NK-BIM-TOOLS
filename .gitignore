@@ -1,12 +1,17 @@
 # ===== Revit =====
-*.rvt           # File Revit chính (nặng, nhị phân — không nên version control)
+# File Revit chính (nặng, nhị phân — không nên version control)
+*.rvt
 *.rte
 *.rfa
 *.rft
-*.rvt.lock      # File khóa khi Revit đang mở
-*.0*.rvt        # File backup tự động của Revit (vd: Project.0001.rvt)
-Backup/         # Thư mục backup tự động Revit hay tạo cùng file .rvt
-Journal*.txt    # File journal log của Revit
+# File khóa khi Revit đang mở
+*.rvt.lock
+# File backup tự động của Revit (vd: Project.0001.rvt)
+*.0*.rvt
+# Thư mục backup tự động Revit hay tạo cùng file .rvt
+Backup/
+# File journal log của Revit
+Journal*.txt
 
 # ===== Dynamo =====
 *.dyn.bak
@@ -16,7 +21,8 @@ Journal*.txt    # File journal log của Revit
 __pycache__/
 *.pyc
 *.pyd
-bin/            # Thư mục biên dịch của pyRevit extension (nếu có)
+# Thư mục biên dịch của pyRevit extension (nếu có)
+bin/
 *.egg-info/
 
 # ===== Python chung =====
@@ -43,4 +49,5 @@ $RECYCLE.BIN/
 *.log
 *.tmp
 *.temp
-~$*             # File tạm Office (Word/Excel) hay sinh ra khi mở file
+# File tạm Office (Word/Excel) hay sinh ra khi mở file
+~$*
