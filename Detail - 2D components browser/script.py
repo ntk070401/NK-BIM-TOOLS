@@ -17,10 +17,13 @@ clr.AddReference("PresentationCore")
 clr.AddReference("PresentationFramework")
 clr.AddReference("WindowsBase")
 clr.AddReference("System")   # System.Diagnostics.Process lives in System.dll
+clr.AddReference("System.Drawing")
 
 from System import Array, Byte
+from System.Drawing import Size
+from System.Drawing.Imaging import ImageFormat
 from System.IO import MemoryStream
-from System.Windows import RoutedEventHandler
+from System.Windows import RoutedEventHandler, SystemParameters
 from System.Windows.Controls import Button, TreeViewItem
 from System.Windows.Media.Imaging import BitmapImage, BitmapCacheOption
 
@@ -57,6 +60,11 @@ SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
 PROJECT_ID = doc.CreationGUID.ToString()
 THUMB_DIR = os.path.join(APP_DIR, "thumbs", PROJECT_ID)
 REGION_THUMB_DIR = os.path.join(APP_DIR, "region_thumbs", PROJECT_ID)   # readable PNGs, one per type
+
+# Detail Item thumbnails: use the preview image that Revit already has, which is fast
+# and always up to date. Set to False to always read the image from the family file.
+USE_REVIT_PREVIEW = True
+REVIT_PREVIEW_PX = 256
 
 # Filled Region preview rendering (a temporary drafting view, rolled back afterwards)
 PREVIEW_SCALE = 10        # drafting view scale 1:10
@@ -195,11 +203,59 @@ def png_to_image(png):
 
 
 # ---------------------------------------------------------------------------
-# Thumbnails: generated from the family itself, cached on disk
+# Thumbnails: Revit's own preview image, or else the preview of the family file.
+# Opening a family is slow, so images from family files are cached on disk.
 # ---------------------------------------------------------------------------
-def thumb_path(family_name):
-    key = hashlib.md5(family_name.encode("utf-8")).hexdigest()
-    return os.path.join(THUMB_DIR, key + ".png")
+THUMBS = {}      # family name -> (image or None, reason when there is no image)
+
+
+def is_blank(img):
+    """True when every pixel of the image is the same."""
+    stride = img.PixelWidth * ((img.Format.BitsPerPixel + 7) // 8)
+    pixels = Array.CreateInstance(Byte, stride * img.PixelHeight)
+    img.CopyPixels(pixels, stride, 0)
+    data = bytes(bytearray(pixels))
+    size = stride // img.PixelWidth
+    return data == data[:size] * (len(data) // size)
+
+
+def revit_preview(symbol):
+    """The preview image Revit shows for this type, or None."""
+    try:
+        bitmap = symbol.GetPreviewImage(Size(REVIT_PREVIEW_PX, REVIT_PREVIEW_PX))
+        if bitmap is None:
+            return None
+        ms = MemoryStream()
+        bitmap.Save(ms, ImageFormat.Png)
+        bitmap.Dispose()
+        img = png_to_image(ms.ToArray())
+        return None if img is None or is_blank(img) else img
+    except Exception:
+        return None
+
+
+def thumb_prefix(family_name):
+    return hashlib.md5(family_name.encode("utf-8")).hexdigest()
+
+
+def thumb_path(family):
+    """Cache file of a family. The name changes when a changed family is saved."""
+    try:
+        version = family.VersionGuid.ToString()
+    except Exception:                        # e.g. a project that was never saved
+        version = "0"
+    return os.path.join(THUMB_DIR, "{}_{}.png".format(thumb_prefix(family.Name), version))
+
+
+def remove_cached_thumbs(family_name):
+    """Delete the cached images of a family, including those of older versions."""
+    prefix = thumb_prefix(family_name)
+    for fn in os.listdir(THUMB_DIR):
+        if fn.startswith(prefix):
+            try:
+                os.remove(os.path.join(THUMB_DIR, fn))
+            except OSError:
+                pass
 
 
 def pick_preview_view(fdoc):
@@ -220,9 +276,12 @@ def pick_preview_view(fdoc):
 
 
 def make_family_thumb(family):
-    """Open the family in the background, save a temp copy, read its preview PNG."""
+    """Open the family in the background, save a temp copy, read its preview PNG.
+
+    Returns (PNG bytes or None, reason when there is no PNG).
+    """
     if not family.IsEditable:
-        return None
+        return None, u"Revit does not allow this family to be opened"
     fdoc = None
     tmp_dir = tempfile.mkdtemp(prefix="dib_")
     try:
@@ -234,9 +293,10 @@ def make_family_thumb(family):
             opts.PreviewViewId = view.Id
         tmp_file = os.path.join(tmp_dir, "preview.rfa")
         fdoc.SaveAs(tmp_file, opts)
-        return read_png(tmp_file)
-    except Exception:
-        return None
+        png = read_png(tmp_file)
+        return png, u"" if png else u"The family file has no preview image"
+    except Exception as ex:
+        return None, u"{}".format(ex)
     finally:
         if fdoc is not None:
             try:
@@ -246,40 +306,51 @@ def make_family_thumb(family):
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def load_cached_thumb(family_name):
-    p = thumb_path(family_name)
-    try:
-        if os.path.getsize(p) == 0:      # empty file = generation failed earlier
-            return None
-        with open(p, "rb") as f:
-            return png_to_image(f.read())
-    except Exception:
-        return None
+def family_file_thumb(family):
+    """(image, reason) from the family file, using the disk cache when possible."""
+    path = thumb_path(family)
+    reason_path = path + ".txt"              # kept so a failed family is not opened every time
+    img = load_thumb_file(path)
+    if img is not None:
+        return img, u""
+    if os.path.exists(reason_path):
+        with open(reason_path, "rb") as f:
+            return None, f.read().decode("utf-8")
+    png, reason = make_family_thumb(family)
+    img = png_to_image(png)
+    remove_cached_thumbs(family.Name)
+    if img is None:
+        reason = reason or u"The preview image could not be read"
+        with open(reason_path, "wb") as f:
+            f.write(reason.encode("utf-8"))
+        return None, reason
+    with open(path, "wb") as f:
+        f.write(png)
+    return img, u""
 
 
 def ensure_thumbs(infos, rebuild=False):
-    """Generate missing thumbnails (all of them when rebuild=True)."""
+    """Fill THUMBS for families that are not in it yet (for all when rebuild=True)."""
     if not os.path.isdir(THUMB_DIR):
         os.makedirs(THUMB_DIR)
     if rebuild:
+        THUMBS.clear()
         for info in infos:
-            try:
-                os.remove(thumb_path(info.Name))
-            except OSError:
-                pass
-    missing = [i for i in infos if not os.path.exists(thumb_path(i.Name))]
+            remove_cached_thumbs(info.Name)
+    missing = [i for i in infos if i.Name not in THUMBS]
     if not missing:
         return
     total = len(missing)
-    with forms.ProgressBar(title="Building thumbnails... ({value} of {max_value})",
+    with forms.ProgressBar(title="Loading thumbnails... ({value} of {max_value})",
                            cancellable=True) as pb:
         for n, info in enumerate(missing, 1):
             if pb.cancelled:
+                for left in missing[n - 1:]:
+                    THUMBS[left.Name] = (None, u"Cancelled. Click Refresh to continue")
                 break
             pb.update_progress(n, total)
-            png = make_family_thumb(info.Family)
-            with open(thumb_path(info.Name), "wb") as f:
-                f.write(png or b"")
+            img = revit_preview(info.Symbols[0]) if USE_REVIT_PREVIEW else None
+            THUMBS[info.Name] = (img, u"") if img else family_file_thumb(info.Family)
 
 
 # ---------------------------------------------------------------------------
@@ -351,7 +422,11 @@ class FamItem(object):
         self.Sub = u"Detail Items \u2022 {} Type{}".format(
             len(info.Symbols), u"" if len(info.Symbols) == 1 else u"s")
         self.Placed = u"Placed: {}".format(info.PlacedCount)
-        self.Thumb = load_cached_thumb(info.Name)
+        self.TypeNames = [symbol_name(sym).lower() for sym in info.Symbols]
+        self.Thumb, self.Problem = THUMBS.get(info.Name, (None, u""))
+        self.Tip = info.Name
+        if self.Problem:
+            self.Tip += u"\nNo preview: " + self.Problem
         self.Heart = HEART_OFF
 
 
@@ -839,6 +914,7 @@ XAML = u"""
             <Button DockPanel.Dock="Right" Content="&#x2715;" Style="{StaticResource Flat}"
                     Foreground="#6B7280" Width="26" Click="clear_click"/>
             <TextBox x:Name="txt_search" BorderThickness="0" Height="34"
+                     ToolTip="Search family names and type names"
                      VerticalContentAlignment="Center" TextChanged="search_changed"/>
           </DockPanel>
         </Border>
@@ -867,7 +943,7 @@ XAML = u"""
               <Border x:Name="card" Width="210" Height="250" Margin="5"
                       CornerRadius="14" Background="White"
                       BorderBrush="#C4C8CF" BorderThickness="1"
-                      ToolTip="{Binding Key}">
+                      ToolTip="{Binding Tip}">
                 <Grid Margin="10">
                   <Grid.RowDefinitions>
                     <RowDefinition Height="125"/>
@@ -1141,6 +1217,9 @@ class BrowserWindow(forms.WPFWindow):
 
     def __init__(self, settings, items, state, fr_items=None):
         forms.WPFWindow.__init__(self, XAML, literal_string=True)
+        area = SystemParameters.WorkArea            # already in scaled units
+        self.Width = min(self.Width, area.Width)
+        self.Height = min(self.Height, area.Height)
         self.settings = settings
         self.items = items
         self.fr_items = fr_items or []
@@ -1216,7 +1295,7 @@ class BrowserWindow(forms.WPFWindow):
         shown = []
         for it in self.source_items():
             it.Heart = HEART_ON if it.Key in favs else HEART_OFF
-            if text in it.Key.lower():
+            if text in it.Key.lower() or any(text in name for name in it.TypeNames):
                 shown.append(it)
         self.lb_items.ItemsSource = shown
 
@@ -1238,6 +1317,14 @@ class BrowserWindow(forms.WPFWindow):
             self.txt_folder.Text = u"All Detail Items"
         self.txt_count.Text = u"{} items".format(len(shown))
         self.txt_status.Text = u"{} detail item families in project".format(len(self.items))
+        failed = [i for i in self.items if i.Problem]
+        if failed:
+            self.txt_status.Text += u"  \u2022  {} without preview (hover for details)".format(
+                len(failed))
+            lines = [u"{}: {}".format(i.Name, i.Problem) for i in failed[:20]]
+            if len(failed) > 20:
+                lines.append(u"... and {} more".format(len(failed) - 20))
+            self.txt_status.ToolTip = u"\n".join(lines)
 
     # ---- types panel -----------------------------------------------------
     def refresh_types(self):
@@ -1253,11 +1340,18 @@ class BrowserWindow(forms.WPFWindow):
         rows = [r for r in rows if text in r.Name.lower()]
         self.lb_types.ItemsSource = rows
         self.txt_type_title.Text = u"Types: {} ({})".format(fam.Name, len(fam.Symbols))
+        # the type chosen before, else the first one that matches the main search
+        search = (self.txt_search.Text or u"").strip().lower()
         idx = 0
         for n, r in enumerate(rows):
             if r.Name == self.state.get("type"):
                 idx = n
                 break
+        else:
+            for n, r in enumerate(rows):
+                if search in r.Name.lower():
+                    idx = n
+                    break
         if rows:
             self.lb_types.SelectedIndex = idx
             self.lb_types.ScrollIntoView(rows[idx])
@@ -1312,6 +1406,10 @@ class BrowserWindow(forms.WPFWindow):
     def search_changed(self, sender, args):
         self.state["search"] = self.txt_search.Text or u""
         if self.ready:
+            # let a search for another type name choose the type again
+            text = self.state["search"].strip().lower()
+            if not any(text in (self.state.get(k) or u"").lower() for k in ("selected", "type")):
+                self.state["type"] = None
             self.refresh()
 
     def clear_click(self, sender, args):
@@ -1604,6 +1702,7 @@ while True:
     win.ShowDialog()
 
     if win.action == "refresh":
+        THUMBS.clear()
         continue
     if win.action == "rebuild":
         rebuild = True

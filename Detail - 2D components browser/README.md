@@ -9,9 +9,12 @@ Usage:
   Revit's own sketch command with that type.
 
 Notes:
-- The first run opens each family in the background to build its thumbnail, so
-  it can take a while. Later runs use the saved thumbnails.
-- Click **Rebuild Thumbnails** after editing a family.
+- Search matches family names and type names.
+- Thumbnails use Revit's own preview image. Families without one are opened in
+  the background on the first run, which can take a while.
+- A changed family gets a new thumbnail after the project is saved. Click
+  **Rebuild Thumbnails** to update it sooner.
+- Hover the status line to see which families have no preview and why.
 - If Revit cannot start the sketch for a type directly, a tiny temporary region
   marked `__2DFB_TEMP__` in Comments is added to the active view and removed after
   the sketch. This adds two Undo steps.
