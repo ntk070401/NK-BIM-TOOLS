@@ -51,6 +51,17 @@ def get_param_string(element, param_name):
     return val or ""
 
 
+def id_key(element_id):
+    """Return a plain int for an ElementId on any Revit version.
+
+    ElementId.Value exists from Revit 2024; IntegerValue was removed in 2026.
+    """
+    try:
+        return int(element_id.Value)
+    except AttributeError:
+        return int(element_id.IntegerValue)
+
+
 def natural_sort_key(text):
     """Split text into digit/non-digit chunks so numbers sort numerically
     (e.g. 'DM-9.00' comes before 'DM-10.00' instead of after, as plain
@@ -230,7 +241,7 @@ class SheetEditForm(Form):
         self.grid.Columns.Add(col_name)
 
         for sh in sheets:
-            row_index = self.grid.Rows.Add(sh.Id.IntegerValue, sh.SheetNumber, sh.Name)
+            row_index = self.grid.Rows.Add(id_key(sh.Id), sh.SheetNumber, sh.Name)
             self.grid.Rows[row_index].Height = 40
 
         self.Controls.Add(self.grid)
@@ -329,7 +340,7 @@ edited_rows = edit_form.result_rows
 # Step 3: apply changes inside a Transaction
 # ---------------------------------------------------------------------------
 # Build lookup: ElementId -> ViewSheet, and original values
-sheet_by_id = {s.Id.IntegerValue: s for s in filtered_sheets}
+sheet_by_id = {id_key(s.Id): s for s in filtered_sheets}
 
 changes = []  # (sheet, new_number, new_name, old_number)
 for eid, new_number, new_name in edited_rows:
@@ -354,9 +365,9 @@ try:
     temp_map = {}
     for sheet, new_number, new_name, old_number, old_name in changes:
         if new_number != old_number:
-            temp_number = "TMP_{}".format(sheet.Id.IntegerValue)
+            temp_number = "TMP_{}".format(id_key(sheet.Id))
             sheet.SheetNumber = temp_number
-            temp_map[sheet.Id.IntegerValue] = temp_number
+            temp_map[id_key(sheet.Id)] = temp_number
 
     # Pass 2: set final Sheet Number and Sheet Name
     for sheet, new_number, new_name, old_number, old_name in changes:
