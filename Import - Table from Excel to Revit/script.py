@@ -22,6 +22,12 @@ TextNote width is measured against the actual rendered width of each
 cell's text (at the chosen Text Note Type's real font/size) so long
 text stays on one line (overflowing past the cell, like Excel) rather
 than wrapping into two lines just because the cell column is narrow.
+Cells with Wrap Text on in Excel do wrap at the cell width.
+
+The table is laid out along the right and up directions of the view, so it
+also works in sections, elevations and rotated plans. It is put in a detail
+group. Run the tool with that group selected to replace it with the cells
+that are on the clipboard now.
 
 Falls back to plain tab-separated text (uniform cell size, no merge,
 no alignment) if Excel HTML clipboard data is not available.
@@ -41,10 +47,11 @@ clr.AddReference('System.Drawing')
 clr.AddReference('System')
 
 from System import IO
+from System.Collections.Generic import List
 from System.Net import WebUtility
-from System.Drawing import Point, Size, Font, FontStyle, GraphicsUnit, Bitmap, Graphics
+from System.Drawing import Size, SizeF, Font, FontStyle, GraphicsUnit, Bitmap, Graphics
 from System.Windows.Forms import (
-    Clipboard, Form, Label as WinLabel, TextBox as WinTextBox,
+    Clipboard, Form, Label as WinLabel,
     ComboBox as WinComboBox, Button as WinButton, DialogResult,
     FormStartPosition, ComboBoxStyle, FormBorderStyle, AutoScaleMode,
     TableLayoutPanel, FlowLayoutPanel, DockStyle, FlowDirection,
@@ -52,9 +59,14 @@ from System.Windows.Forms import (
 )
 
 from Autodesk.Revit.DB import (
-    XYZ, Line, Transaction, TextNote, TextNoteOptions, TextNoteType,
+    Line, Transaction, TextNote, TextNoteOptions, TextNoteType,
     FilteredElementCollector, HorizontalTextAlignment, VerticalTextAlignment,
-    ViewType, BuiltInCategory, GraphicsStyleType, BuiltInParameter, TextRange
+    ViewType, BuiltInCategory, GraphicsStyleType, BuiltInParameter, TextRange,
+    Element, ElementId, Group, GroupType, DetailCurve, Plane, SketchPlane,
+    SubTransaction, TransactionGroup
+)
+from Autodesk.Revit.Exceptions import (
+    InvalidOperationException, OperationCanceledException
 )
 
 from pyrevit import forms, revit, script
@@ -71,6 +83,8 @@ DEFAULT_FALLBACK_WIDTH_IN = 1.0
 DEFAULT_FALLBACK_HEIGHT_IN = 0.3
 DEFAULT_PADDING_PERCENT = 10.0
 BASE_TEXT_SIZE_IN = 3.0 / 32.0  # size-multiplier reference (3/32" text)
+
+GROUP_PREFIX = 'Excel Table '   # name of the detail groups made by this tool
 
 def inch_to_ft(value_inch):
     """Convert an inch value to Revit internal feet."""
@@ -113,7 +127,7 @@ def measure_text_width_ft(text, font_family, point_size, font_style, width_facto
 allowed_view_types = [
     ViewType.FloorPlan, ViewType.CeilingPlan, ViewType.Elevation,
     ViewType.Section, ViewType.DraftingView, ViewType.EngineeringPlan,
-    ViewType.Legend
+    ViewType.Legend, ViewType.Detail, ViewType.AreaPlan
 ]
 if view.ViewType not in allowed_view_types:
     forms.alert(
@@ -123,6 +137,73 @@ if view.ViewType not in allowed_view_types:
     )
 
 view_scale = view.Scale if view.Scale else 1
+
+# The table is drawn along these axes: x to the right and y up on the screen.
+AXIS_X = view.RightDirection
+AXIS_Y = view.UpDirection
+
+
+def is_plan_view():
+    """True when the view looks straight up or down."""
+    return abs(view.ViewDirection.Z) > 0.999
+
+
+# ---------------------------------------------------------------------------
+# 0b. An existing table can be selected to update it
+# ---------------------------------------------------------------------------
+def element_name(element):
+    """Element.Name, which some IronPython versions cannot read on types."""
+    try:
+        return element.Name
+    except Exception:
+        return Element.Name.GetValue(element)
+
+
+def find_selected_table():
+    """The selected detail group made by this tool, or None."""
+    groups = []
+    for element_id in uidoc.Selection.GetElementIds():
+        element = doc.GetElement(element_id)
+        if isinstance(element, Group) and element.OwnerViewId == view.Id:
+            if element_name(element.GroupType).startswith(GROUP_PREFIX):
+                groups.append(element)
+    return groups[0] if len(groups) == 1 else None
+
+
+def read_table(group):
+    """(top-left corner, line style name, Text Note Type name) of an existing table.
+
+    Read from the drawn elements, so it is right even after the table was moved.
+    The last two are None when the group has no lines or no text.
+    """
+    points, style_name, type_name = [], None, None
+    for member_id in group.GetMemberIds():
+        member = doc.GetElement(member_id)
+        if isinstance(member, DetailCurve):
+            points.extend(member.GeometryCurve.GetEndPoint(i) for i in (0, 1))
+            style_name = style_name or element_name(member.LineStyle)
+        elif isinstance(member, TextNote):
+            type_name = type_name or element_name(doc.GetElement(member.GetTypeId()))
+    if not points:
+        return None, style_name, type_name
+    base = points[0]
+    left = min((p - base).DotProduct(AXIS_X) for p in points)
+    top = max((p - base).DotProduct(AXIS_Y) for p in points)
+    return base + AXIS_X * left + AXIS_Y * top, style_name, type_name
+
+
+old_table = find_selected_table()
+old_corner = old_style = old_type = None
+if old_table is not None:
+    UPDATE, CREATE = 'Update the selected table', 'Create a new table'
+    choice = forms.CommandSwitchWindow.show(
+        [UPDATE, CREATE], message='An Excel table is selected')
+    if not choice:
+        script.exit()
+    if choice == UPDATE:
+        old_corner, old_style, old_type = read_table(old_table)
+    if old_corner is None:
+        old_table = None
 
 # ---------------------------------------------------------------------------
 # 1. Read table data from clipboard
@@ -326,10 +407,50 @@ def parse_rich_text(inner_html, base_flags, css_classes):
     return text, char_flags
 
 
+def parse_wrap(style_text):
+    """True/False when a CSS text turns Wrap Text on/off, None when it says nothing."""
+    m = re.search(r'white-space\s*:\s*([\w\-]+)', style_text or '', re.I)
+    return m.group(1).lower() == 'normal' if m else None
+
+
+def is_hidden(attrs):
+    """True for a row or column that is hidden in Excel."""
+    return bool(re.search(r'display\s*:\s*none', attrs, re.I))
+
+
+def parse_hidden_columns(html_fragment):
+    """Indexes of the hidden columns, from the <col> tags."""
+    hidden, index = set(), 0
+    for attrs in re.findall(r'<col\b([^>]*)>', html_fragment, re.I):
+        span = int(get_attr_value(attrs, 'span') or 1)
+        if is_hidden(attrs):
+            hidden.update(range(index, index + span))
+        index += span
+    return hidden
+
+
+def drop_hidden(cells, sizes, hidden, start_key, span_key):
+    """Take hidden rows (or columns) out of the table. Returns (cells, sizes).
+
+    Merged cells get shorter; cells that are completely hidden disappear.
+    """
+    kept_cells = []
+    for cell in cells:
+        first, span = cell[start_key], cell[span_key]
+        visible = [i for i in range(first, first + span) if i not in hidden]
+        if visible:
+            cell[start_key] = visible[0] - len([i for i in hidden if i < visible[0]])
+            cell[span_key] = len(visible)
+            kept_cells.append(cell)
+    if sizes:
+        sizes = [size for i, size in enumerate(sizes) if i not in hidden]
+    return kept_cells, sizes
+
+
 def parse_css_classes(raw_html):
     """Parse '.classname { ... }' rules from every <style> block.
 
-    Returns {class_name: {'align': ..., 'valign': ..., 'format': {...}}}.
+    Returns {class_name: {'align': ..., 'valign': ..., 'wrap': ..., 'format': {...}}}.
     Excel stores cell alignment and cell-level Bold/Italic/Underline in
     classes such as .xl65, and rich-text runs in classes such as .font5.
     """
@@ -347,6 +468,9 @@ def parse_css_classes(raw_html):
             valign_m = re.search(r'vertical-align\s*:\s*(\w+)', body, re.I)
 
             entry = classes.setdefault(class_name, {})
+            wrap = parse_wrap(body)
+            if wrap is not None:
+                entry['wrap'] = wrap
             if align_m and align_m.group(1).lower() != 'general':
                 entry['align'] = align_m.group(1).lower()
             if valign_m:
@@ -460,8 +584,11 @@ def parse_html_table(html_fragment, css_classes):
     occupied = {}
     max_cols = 0
     row_heights_pt = []
+    hidden_rows = set()
 
     for r, (tr_attrs, row_html) in enumerate(row_iter):
+        if is_hidden(tr_attrs):
+            hidden_rows.add(r)
         height_m = re.search(r'height\s*:\s*([\d.]+)pt', tr_attrs, re.I)
         row_heights_pt.append(float(height_m.group(1)) if height_m else None)
 
@@ -492,6 +619,8 @@ def parse_html_table(html_fragment, css_classes):
                 valign_m = re.search(r"valign\s*=\s*['\"]?(\w+)['\"]?", attrs, re.I)
             valign = valign_m.group(1).lower() if valign_m else None
 
+            wrap = parse_wrap(get_attr_value(attrs, 'style'))
+
             # fall back to CSS class rules (Excel usually puts alignment here)
             for cls in cell_classes:
                 class_info = css_classes.get(cls)
@@ -501,6 +630,12 @@ def parse_html_table(html_fragment, css_classes):
                     align = class_info['align']
                 if valign is None and 'valign' in class_info:
                     valign = class_info['valign']
+                if wrap is None and 'wrap' in class_info:
+                    wrap = class_info['wrap']
+
+            # numbers with General alignment only have the align attribute
+            if align is None:
+                align = (get_attr_value(attrs, 'align') or '').lower() or None
 
             # cell-level formatting: CSS class first, then inline style
             cell_format = {}
@@ -519,7 +654,7 @@ def parse_html_table(html_fragment, css_classes):
                 'row': r, 'col': c,
                 'rowspan': rowspan, 'colspan': colspan,
                 'text': text, 'align': align, 'valign': valign,
-                'flags': char_flags
+                'flags': char_flags, 'wrap': bool(wrap)
             })
             c += colspan
         max_cols = max(max_cols, c)
@@ -535,6 +670,16 @@ def parse_html_table(html_fragment, css_classes):
         row_heights_pt = None
 
     col_widths_pt = parse_col_widths_pt(html_fragment, n_cols)
+
+    hidden_cols = set(c for c in parse_hidden_columns(html_fragment) if c < n_cols)
+    placed_cells, row_heights_pt = drop_hidden(
+        placed_cells, row_heights_pt, hidden_rows, 'row', 'rowspan')
+    placed_cells, col_widths_pt = drop_hidden(
+        placed_cells, col_widths_pt, hidden_cols, 'col', 'colspan')
+    n_rows -= len(hidden_rows)
+    n_cols -= len(hidden_cols)
+    if not placed_cells:
+        return None
 
     return placed_cells, n_rows, n_cols, col_widths_pt, row_heights_pt
 
@@ -576,10 +721,6 @@ else:
     placed_cells, n_rows, n_cols = parse_plain_text_table()
     col_widths_pt = None
     row_heights_pt = None
-
-merged_count = sum(1 for c in placed_cells if c['rowspan'] > 1 or c['colspan'] > 1)
-align_count = sum(1 for c in placed_cells if c.get('align'))
-valign_count = sum(1 for c in placed_cells if c.get('valign'))
 
 # ---------------------------------------------------------------------------
 # 2. Combined input dialog
@@ -625,9 +766,12 @@ class TableSetupForm(Form):
     """
 
     def __init__(self):
-        # Let WinForms scale the entire form consistently for the active display.
-        # Do not multiply font sizes, control positions, or dimensions manually.
+        # Sizes below are for 100% display scaling (96 DPI). WinForms scales them
+        # once, in ResumeLayout at the end of __init__. Without AutoScaleDimensions
+        # it would not scale them at all.
+        self.SuspendLayout()
         self.AutoScaleMode = AutoScaleMode.Dpi
+        self.AutoScaleDimensions = SizeF(96, 96)
         self.Font = Font('Segoe UI', 9.0, FontStyle.Regular, GraphicsUnit.Point)
 
         self.Text = 'Table Setup'
@@ -708,13 +852,8 @@ class TableSetupForm(Form):
 
         self.AcceptButton = btn_ok
         self.CancelButton = btn_cancel
-
-    def _make_textbox(self, default_text):
-        control = WinTextBox(Text=default_text)
-        control.Dock = DockStyle.Fill
-        control.MinimumSize = Size(140, 0)
-        control.Margin = Padding(0, 4, 0, 4)
-        return control
+        self.ResumeLayout(False)
+        self.PerformLayout()
 
     def _make_combo_box(self):
         control = WinComboBox()
@@ -739,14 +878,15 @@ class TableSetupForm(Form):
         self.layout.Controls.Add(control, 1, row)
         self._last_control = control
 
-setup_form = TableSetupForm()
-result = setup_form.ShowDialog()
-
-if result != DialogResult.OK:
-    script.exit()
-
-chosen_line_style_name = setup_form.cb_line_style.SelectedItem
-chosen_text_type_name = setup_form.cb_text_type.SelectedItem
+if old_style in line_style_dict and old_type in text_type_dict:
+    # an updated table keeps its line style and Text Note Type
+    chosen_line_style_name, chosen_text_type_name = old_style, old_type
+else:
+    setup_form = TableSetupForm()
+    if setup_form.ShowDialog() != DialogResult.OK:
+        script.exit()
+    chosen_line_style_name = setup_form.cb_line_style.SelectedItem
+    chosen_text_type_name = setup_form.cb_text_type.SelectedItem
 
 if not chosen_line_style_name or not chosen_text_type_name:
     forms.alert('Missing input. Please select a line style and a Text Note Type.', exitscript=True)
@@ -796,10 +936,53 @@ SAFETY_MARGIN = 1.08  # small buffer so measured width isn't a tight fit
 # ---------------------------------------------------------------------------
 # 3. Pick insertion point (top-left corner of the table)
 # ---------------------------------------------------------------------------
-try:
-    origin = uidoc.Selection.PickPoint('Pick the top-left corner of the table')
-except Exception:
-    script.exit()
+def pick_corner():
+    """Ask for the top-left corner. Returns None when the user presses Esc.
+
+    PickPoint needs a work plane that faces the view. Sections and elevations
+    often have none, so one is set for the pick and rolled back afterwards.
+    """
+    prompt = 'Pick the top-left corner of the table'
+    if is_plan_view():
+        try:
+            return uidoc.Selection.PickPoint(prompt)
+        except OperationCanceledException:
+            return None
+        except InvalidOperationException:
+            pass                    # no work plane: set one below
+
+    group = TransactionGroup(doc, 'Pick table position')
+    group.Start()
+    try:
+        t = Transaction(doc, 'Set work plane')
+        t.Start()
+        plane = Plane.CreateByNormalAndOrigin(view.ViewDirection, view.Origin)
+        view.SketchPlane = SketchPlane.Create(doc, plane)
+        t.Commit()
+        point = uidoc.Selection.PickPoint(prompt)
+    except OperationCanceledException:
+        return None
+    finally:
+        group.RollBack()
+    # detail lines must lie exactly in the plane of the view
+    normal = view.ViewDirection
+    return point - normal * (point - view.Origin).DotProduct(normal)
+
+
+if old_table is not None:
+    origin = old_corner
+else:
+    try:
+        origin = pick_corner()
+    except Exception as pick_ex:
+        forms.alert('Could not pick a point in this view:\n{}'.format(pick_ex), exitscript=True)
+    if origin is None:
+        script.exit()
+
+
+def at(x, y):
+    """Model point at a distance right of (x) and above (y) the top-left corner."""
+    return origin + AXIS_X * x + AXIS_Y * y
 
 # ---------------------------------------------------------------------------
 # 4. Build geometry: per-column/row sizes (from Excel if available),
@@ -821,11 +1004,11 @@ else:
 # add vertical breathing room so text doesn't touch top/bottom grid lines
 row_heights_ft = [h * (1.0 + pad_fraction) for h in row_heights_ft]
 
-col_x = [origin.X]
+col_x = [0.0]
 for w in col_widths_ft:
     col_x.append(col_x[-1] + w)
 
-row_y = [origin.Y]
+row_y = [0.0]
 for h in row_heights_ft:
     row_y.append(row_y[-1] - h)  # going downward
 
@@ -848,11 +1031,55 @@ valign_map = {
 }
 
 format_errors = []
+notices = []
 
-t = Transaction(doc, 'Create Table from Clipboard')
+
+def remove_table(group):
+    """Delete a table and return its group name, or None when copies still use it."""
+    group_type = group.GroupType
+    name = element_name(group_type)
+    if group_type.Groups.Size > 1:
+        doc.Delete(group.Id)
+        return None
+    doc.Delete(group_type.Id)       # deletes the group with it
+    return name
+
+
+def new_group_name():
+    used = set(element_name(gt) for gt in FilteredElementCollector(doc).OfClass(GroupType))
+    number = 1
+    while GROUP_PREFIX + str(number) in used:
+        number += 1
+    return GROUP_PREFIX + str(number)
+
+
+def group_table(name):
+    """Put the new table in a detail group. The table stays usable when this fails."""
+    st = SubTransaction(doc)
+    st.Start()
+    try:
+        doc.Regenerate()
+        group = doc.Create.NewGroup(created_ids)
+        group.GroupType.Name = name or new_group_name()
+        st.Commit()
+    except Exception as group_ex:
+        st.RollBack()
+        notices.append('The table could not be grouped, so it cannot be updated later:\n{}'.format(
+            group_ex))
+
+
+created_ids = List[ElementId]()
+t = Transaction(doc, 'Update Table from Clipboard' if old_table is not None
+                else 'Create Table from Clipboard')
 t.Start()
 
 try:
+    group_name = None
+    if old_table is not None:
+        group_name = remove_table(old_table)
+        if group_name is None:
+            notices.append('Copies of this table exist. Only the selected one was updated.')
+
     # horizontal grid lines - merge consecutive drawable segments into
     # a single continuous Detail Line instead of one line per unit cell
     for i in range(n_rows + 1):
@@ -879,11 +1106,12 @@ try:
             run_end = j  # exclusive
 
             line = Line.CreateBound(
-                XYZ(col_x[run_start], row_y[i], origin.Z),
-                XYZ(col_x[run_end], row_y[i], origin.Z)
+                at(col_x[run_start], row_y[i]),
+                at(col_x[run_end], row_y[i])
             )
             dl = doc.Create.NewDetailCurve(view, line)
             dl.LineStyle = chosen_line_style
+            created_ids.Add(dl.Id)
 
     # vertical grid lines - merge consecutive drawable segments into
     # a single continuous Detail Line instead of one line per unit cell
@@ -911,11 +1139,12 @@ try:
             run_end = i  # exclusive
 
             line = Line.CreateBound(
-                XYZ(col_x[j], row_y[run_start], origin.Z),
-                XYZ(col_x[j], row_y[run_end], origin.Z)
+                at(col_x[j], row_y[run_start]),
+                at(col_x[j], row_y[run_end])
             )
             dl = doc.Create.NewDetailCurve(view, line)
             dl.LineStyle = chosen_line_style
+            created_ids.Add(dl.Id)
 
     # text notes, respecting merged bounding box + alignment + padding
     for cell in placed_cells:
@@ -978,7 +1207,10 @@ try:
             content, font_family_name, point_size, cell_font_style, width_factor
         ) * SAFETY_MARGIN
 
-        desired_width = max(desired_width_cell, measured_width_ft)
+        if cell.get('wrap'):
+            desired_width = desired_width_cell
+        else:
+            desired_width = max(desired_width_cell, measured_width_ft)
 
         safe_width = desired_width
         if safe_width < min_width_limit:
@@ -987,9 +1219,10 @@ try:
             safe_width = max_width_limit
 
         note = TextNote.Create(
-            doc, view.Id, XYZ(anchor_x, anchor_y, origin.Z),
+            doc, view.Id, at(anchor_x, anchor_y),
             safe_width, content, text_options
         )
+        created_ids.Add(note.Id)
 
         # formatting errors must never remove or roll back the text itself
         try:
@@ -997,15 +1230,16 @@ try:
         except Exception as format_ex:
             format_errors.append('Cell ({}, {}): {}'.format(r + 1, c + 1, format_ex))
 
+    group_table(group_name)
     t.Commit()
 
     if format_errors:
-        forms.alert(
-            'Table created, but Bold/Italic/Underline could not be applied '
-            'to {} cell(s).\n\nFirst error:\n{}'.format(
-                len(format_errors), format_errors[0]
-            )
+        notices.append(
+            'Bold/Italic/Underline could not be applied to {} cell(s).\n'
+            'First error: {}'.format(len(format_errors), format_errors[0])
         )
+    if notices:
+        forms.alert('The table is in the view, but:\n\n' + '\n\n'.join(notices))
 
 except Exception as ex:
     t.RollBack()
