@@ -11,7 +11,7 @@ clr.AddReference("PresentationCore")
 clr.AddReference("PresentationFramework")
 clr.AddReference("WindowsBase")
 
-from System.Windows import GridLength, GridUnitType, Thickness, VerticalAlignment
+from System.Windows import GridLength, GridUnitType, SystemParameters, Thickness, VerticalAlignment
 from System.Windows.Controls import (Grid, ColumnDefinition, RowDefinition, CheckBox,
                                      TextBlock, TextBox, ComboBox, Button, Border)
 from System.Windows.Media import Brushes
@@ -292,6 +292,9 @@ class PlansWindow(forms.WPFWindow):
 
     def __init__(self, levels, vfts, plans, templates, scopes):
         forms.WPFWindow.__init__(self, XAML, literal_string=True)
+        area = SystemParameters.WorkArea         # already in scaled units
+        self.Width = min(self.Width, area.Width)
+        self.Height = min(self.Height, area.Height)
         self.levels, self.vfts, self.plans = levels, vfts, plans
         self.all_tpls, self.scopes = templates, scopes
         self.tpls = [None]
