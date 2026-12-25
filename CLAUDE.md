@@ -9,7 +9,11 @@ pyRevit tools for structural BIM work in Revit. This repository is public.
   them unasked.
 
 ## Structure
-One folder per tool, named `Category - Name` (for example `Sheet - Editing`):
+The repo holds a pyRevit extension that pyRevit loads directly. One folder per tool:
+`BIMTools.extension/BIM Tools.tab/<Category>.panel/<Name>.pushbutton`, for
+example `Sheet.panel/Editing.pushbutton`. In text, a tool is called
+`Category - Name` (`Sheet - Editing`). Categories follow the kind of work
+(Sheet, View, Slab...); reuse an existing panel where one fits. Each tool folder has:
 - `script.py`: the tool
 - `icon.png`: 256 x 256 px, supplied by the user
 - `README.md`: short, about 10-15 lines: one-sentence description, Usage,
@@ -21,10 +25,10 @@ When adding or renaming a tool, update the Tools table in the root `README.md`.
 - Support Revit 2024 to 2026.
 - Never use `ElementId.IntegerValue` directly: it was removed in Revit 2026.
   Use `ElementId.Value` and fall back to `IntegerValue` for older versions,
-  as `id_key()` does in `Sheet - Editing/script.py`.
+  as `id_key()` does in the `Sheet - Editing` script.
 - Windows must stay readable at 250% display scaling. In WinForms, use
   `AutoScaleMode.Dpi` with layout panels, and do not multiply sizes by hand.
-  `TableSetupForm` in `Import - Table from Excel to Revit/script.py` is the
+  `TableSetupForm` in the `Import - Table from Excel to Revit` script is the
   reference.
 - Put model changes in a transaction and roll back on error, so one Undo
   reverts the whole run.
