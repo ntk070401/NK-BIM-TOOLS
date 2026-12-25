@@ -23,6 +23,7 @@ workflows, working toward a complete BIM automation toolkit for modeling process
 | [Selection - Link selection box](Selection%20-%20Link%20selection%20box/) | Create a 3D section box around elements picked in a linked model |
 | [Sheet - Editing](Sheet%20-%20Editing/) | Filter sheets and edit their numbers and names in bulk |
 | [Slab - Update opening from link](Slab%20-%20Update%20opening%20from%20link/) | Update shaft and floor openings to match a linked ARCH model, with revision clouds |
+| [View - Plans from levels](View%20-%20Plans%20from%20levels/) | Create plan views and dependent views from levels, with view template, scope box and names |
 
 ## Notes
 These tools are under active development while learning — expect ongoing 
